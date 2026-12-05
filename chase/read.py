@@ -1,0 +1,250 @@
+import re
+from datetime import datetime
+from email import policy
+from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .find import item_from
+from .records import document, key, matches, safe_path, source
+
+LONDON = ZoneInfo("Europe/London")
+CHAT = re.compile(r"^\[(\d{2}/\d{2}/\d{4}, \d{2}:\d{2}:\d{2})\] ([^:]+): (.*)$")
+ATTACHED = re.compile(r"<attached:\s*([^>]+)>", re.I)
+IMAGE_FORMATS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".pdf"}
+AMOUNT = re.compile(r"£\s*([\d,]+(?:\.\d{1,2})?)")
+
+
+def chat_rows(path):
+    rows = []
+    for n, line in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+        line = line.replace("\u200e", "").replace("\u202f", " ")
+        m = CHAT.fullmatch(line)
+        if m:
+            stamp = datetime.strptime(m[1], "%d/%m/%Y, %H:%M:%S").replace(tzinfo=LONDON).isoformat()
+            if rows and rows[-1][:2] == [stamp, m[2]] and ATTACHED.search(rows[-1][2]):
+                rows[-1][2] += "\n" + m[3]
+            else:
+                rows.append([stamp, m[2], m[3], n])
+        elif rows:
+            rows[-1][2] += "\n" + line
+    return rows
+
+
+def wa_message(root, path, row, transcripts):
+    stamp, sender, raw, n = row
+    attachments, transcript = [], None
+    for name in ATTACHED.findall(raw):
+        asset = safe_path(path.parent, name)
+        if asset:
+            attachments.append(source(root, asset)["file"])
+        stem = Path(name).stem
+        if stem in transcripts and Path(name).suffix.lower() in {".opus", ".ogg", ".m4a"}:
+            transcript = transcripts[stem]
+    body = ATTACHED.sub("", raw).strip()
+    channel = "voice_note" if transcript else "whatsapp"
+    ident = "wa-" + key(f"{stamp}\n{sender}\n{raw.strip()}")
+    return {"id": ident, "client": "larkhall", "channel": channel,
+            "source": source(root, path, line=n), "timestamp": stamp, "sender": sender,
+            "recipients": [], "body": body, "subject": None, "attachments": attachments,
+            "transcript_file": source(root, transcript)["file"] if transcript else None,
+            "transcript": transcript.read_text(encoding="utf-8").strip() if transcript else None,
+            "asset_files": []}
+
+
+def email_message(root, path, cache):
+    mail = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
+    try:
+        stamp = parsedate_to_datetime(str(mail["Date"]))
+    except (ValueError, TypeError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=LONDON)
+    plain = mail.get_body(preferencelist=("plain",))
+    body = plain.get_content().strip() if plain else ""
+    mid = str(mail["Message-ID"] or key(path.read_bytes()))
+    assets = []
+    for part in mail.iter_attachments():
+        ext = Path(part.get_filename() or "").suffix.lower()
+        content = part.get_payload(decode=True)
+        if ext in IMAGE_FORMATS and content:
+            folder = cache / "email_assets"
+            folder.mkdir(parents=True, exist_ok=True)
+            asset = folder / (key(content) + ext)
+            if not asset.exists():
+                asset.write_bytes(content)
+            assets.append(asset.name)
+    return {"id": "em-" + key(mid), "client": "larkhall", "channel": "email",
+            "source": source(root, path, message_id=mid), "timestamp": stamp.isoformat(),
+            "sender": str(mail["From"] or ""), "recipients": [str(mail["To"] or "")],
+            "subject": str(mail["Subject"] or ""), "body": body, "attachments": [],
+            "transcript_file": None, "transcript": None, "asset_files": assets}
+
+
+def collect(root, cache, cutoff, contact, as_of):
+    inbound = root / "this-week/larkhall"
+    transcripts = {p.stem: p for p in sorted((inbound/"transcripts").rglob("*.txt"))}
+    seen, referenced = {}, set()
+    for path in sorted((inbound/"whatsapp").rglob("*.txt")):
+        for row in chat_rows(path):
+            for name in ATTACHED.findall(row[2]):
+                referenced.add(name)
+            if row[1].casefold() == contact.casefold() and datetime.fromisoformat(row[0]) > cutoff:
+                msg = wa_message(root, path, row, transcripts)
+                prior = seen.get(msg["id"])
+                if not prior or (msg["attachments"] and not prior["attachments"]):
+                    seen[msg["id"]] = msg
+    for path in sorted(inbound.rglob("*.eml")):
+        msg = email_message(root, path, cache)
+        if msg and datetime.fromisoformat(msg["timestamp"]) > cutoff:
+            seen[msg["id"]] = msg
+    for path in sorted(inbound.rglob("*")):
+        if path.is_file() and path.suffix.lower() in IMAGE_FORMATS and path.name not in referenced:
+            path_ref = source(root, path)
+            ident = "upload-" + key(path.read_bytes())
+            seen[ident] = {"id": ident, "client": "larkhall", "channel": "whatsapp", "source": path_ref,
+                           "timestamp": as_of, "sender": "Unattributed upload", "recipients": [],
+                           "subject": None, "body": "", "attachments": [path_ref["file"]],
+                           "transcript": None, "transcript_file": None, "asset_files": []}
+    return sorted(seen.values(), key=lambda m: (datetime.fromisoformat(m["timestamp"]), m["id"]))
+
+
+def transition(item, status, why, at, by="agent"):
+    prior = item["status"]
+    if prior != status:
+        item["status"] = status
+        item["history"].append({"at": at, "from": prior, "to": status, "by": by, "why": why})
+
+
+def answer(msg, kind, quote):
+    loc = {"file": msg["transcript_file"], "line": 1} if msg["transcript_file"] else msg["source"]
+    return {"message_id": msg["id"], "channel": msg["channel"], "from": msg["sender"],
+            "at": msg["timestamp"], "quote": quote, "type": kind, "source": loc}
+
+
+def mentions(items, text):
+    low = text.casefold()
+    amounts = {float(m.replace(",", "")) for m in AMOUNT.findall(text)}
+    direct = [i for i in items if i["amount"] in amounts or i["payee"].casefold() in low]
+    if not direct and ("three hundred" in low or "cash" in low or "float" in low):
+        cash = [i for i in items if i["kind"] == "cash_withdrawal"]
+        if len(cash) == 1:
+            return cash
+    if not direct:
+        for item in items:
+            words = set(item["payee"].casefold().split()) - {"card", "station", "london", "co", "atm", "cash"}
+            text_words = set(re.findall(r"[a-z]+", low))
+            if len(words & text_words) >= 2:
+                direct.append(item)
+        if not direct and ("petrol" in low or "fuel" in low):
+            petrol = [item for item in items if "PETROL" in item["payee"]]
+            if len(petrol) == 1:
+                return petrol
+    return direct
+
+
+def advice_item(msg, quote, run_at, type_="advice"):
+    ident = "LAR-ADVICE-" + key(msg["id"])[:8]
+    title = re.sub(r"^(?:fwd|re):\s*", "", msg["subject"] or "", flags=re.I)
+    supplier = re.search(r"(?im)^From: .*?<[^@]+@([a-z]+)coffee\.", quote)
+    if supplier and title:
+        title = f"{supplier[1].title()} supply offer" if "supply" in title.lower() else f"{supplier[1].title()} — {title}"
+    item = item_from({"counterparty": title or ("Maya’s advice request" if type_ == "advice" else "Unmatched reply"),
+                      "type": "other", "amount": 0, "date": msg["timestamp"][:10], "card": None,
+                      "currency": "GBP", "source": msg["source"], "description": "", "id": None}, ident, run_at)
+    deadline = re.search(r"\bby (\d{1,2}\s+[A-Z][a-z]+)\b", quote)
+    item.update(kind="not_chase_item", amount=None, currency=None, question="Is this for a separate advice review?",
+                proposed="Move to advice; no client reply or decision is made by the agent.",
+                next_action=f"Source asks for a response by {deadline[1]}." if deadline else "Review the original message.",
+                answers=[answer(msg, type_, quote)], evidence=[msg["source"]["file"]])
+    item["history"] = []
+    transition(item, "fiona", "Not a chase item; human judgement needed.", run_at)
+    return item
+
+
+def apply_replies(state, messages, root, cache):
+    run_at = state["run_at"]
+    items = state["items"]
+    extras = []
+    for msg in messages:
+        text = msg["transcript"] or msg["body"]
+        low = text.casefold()
+        mentioned = mentions(items, text)
+        paths = [(root, path, name) for name in msg["attachments"]
+                 if (path := safe_path(root, name)) and path.suffix.lower() in IMAGE_FORMATS]
+        paths += [(cache/"email_assets", path, msg["source"]["file"]) for name in msg["asset_files"]
+                  if (path := safe_path(cache/"email_assets", name))]
+        if paths:
+            for base, path, proof in paths:
+                doc = document(base, path, cache)
+                linked = [i for i in items if i["status"] in {"open", "review", "waiting_on_us"} and doc
+                          and doc["is_receipt"] and matches(i, doc)]
+                if len(linked) == 1:
+                    item = linked[0]
+                    a = answer(msg, "document", text or "Document attachment (no caption)")
+                    a["attachment"] = proof
+                    if base != root:
+                        a["email_asset"] = path.name
+                    item["answers"].append(a)
+                    item["evidence"].append(proof)
+                    item["filled"] = {k: doc[k] for k in ("net", "vat", "vat_rate", "description")}
+                    item["flags"] = [] if doc["supplier_vat_number"] else ["Supplier VAT number not visible on receipt."]
+                    item["next_action"] = None
+                    item["proposed"] = None
+                    transition(item, "cleared", "Receipt total, date and card or merchant match the statement.", run_at)
+                elif mentioned:
+                    for item in mentioned:
+                        if item["status"] != "open":
+                            continue
+                        item["answers"].append(answer(msg, "document", text))
+                        item["next_action"] = (f"Attachment shows £{doc['total']:,.2f}; no unambiguous receipt match."
+                                               if doc else "Attachment could not be read as a receipt. Ask for clearer proof.")
+                else:
+                    extras.append(advice_item(msg, text or "Document attachment did not match an open item.", run_at, "unrelated"))
+            continue
+        if re.search(r"\b(can|could|should|may)\s+i\s+(?:take|claim|accept|deduct|sign)\b|forwarded message", low):
+            email_ref = re.search(r"\bemail\b", low) and msg["channel"] != "email"
+            related = next((i for i in reversed(extras) if i["answers"][0]["channel"] == "email"
+                            and (datetime.fromisoformat(msg["timestamp"]) -
+                                 datetime.fromisoformat(i["answers"][0]["at"])).total_seconds() <= 3600), None)
+            if email_ref and related:
+                related["answers"].append(answer(msg, "advice", text))
+            else:
+                extras.append(advice_item(msg, text, run_at))
+            continue
+        if not mentioned:
+            if text and (msg["channel"] == "email" or re.search(r"\b(refund|tax|deadline|invoice|vat)\b", low)):
+                extras.append(advice_item(msg, text, run_at, "unrelated"))
+            continue
+        for item in mentioned:
+            status = item["status"]
+            if status == "cleared":
+                continue
+            if re.search(r"\b(no idea|not sure|don.t know|will (?:dig|look|check)|i.ll (?:dig|look|check))\b", low) and not msg["transcript"]:
+                kind = "promise" if re.search(r"\b(will|i.ll)\b", low) else "unknown"
+                item["next_action"] = "Maya is checking her emails. Follow up." if "email" in low else "Follow up for proof."
+            elif re.search(r"\b(what|which|when|where|who|how|can you)\b.*\?", low) and not msg["transcript"]:
+                kind = "question"
+                if status == "open":
+                    item["next_action"] = "Tom to approve a facts-only reply."
+                    transition(item, "waiting_on_us", "Maya asked about the statement line.", run_at)
+            else:
+                kind = "answer"
+                quote = next((s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
+                              if "float" in s.casefold()), text)
+                prior = [a for a in item["answers"] if a["type"] == "answer"]
+                if prior and prior[-1]["quote"] != quote:
+                    item["proposed"] = "Multiple explanations received. Compare the exact quotes and verify with Maya."
+                    item["next_action"] = "Fiona to review potentially conflicting explanations."
+                    transition(item, "fiona", "More than one differing explanation was received.", run_at)
+                elif status == "open":
+                    item["proposed"] = ("Maya describes a cash float for the market stall, not an expense. Confirm the purpose."
+                                        if item["kind"] == "cash_withdrawal" and "float" in low
+                                        else "Maya provided an explanation without documentary evidence. Review her exact words.")
+                    item["next_action"] = "Confirm or ask again; the claim is not proof."
+                    transition(item, "review", "Explanation received without documentary evidence.", run_at)
+                item["answers"].append(answer(msg, kind, quote))
+                continue
+            item["answers"].append(answer(msg, kind, text))
+    items.extend({item["id"]: item for item in extras}.values())
