@@ -149,6 +149,8 @@ def document(root, path, cache):
     lines = [s.strip() for s in content.splitlines() if s.strip()]
     if not lines:
         return None
+    if any(re.search(r"\b(?:estimate|quote|quotation|pro[\s-]?forma)\b", line, re.I) for line in lines[:8]):
+        return None
     is_image = path.suffix.lower() != ".pdf"
     issuer = re.split(r"\s{2,}", lines[0])[0]
     d = re.search(rf"\b(?:[dp]ate)\s*:?\s*({DMY})", content, re.I)
