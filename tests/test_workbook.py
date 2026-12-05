@@ -78,3 +78,23 @@ def test_reference_cross_check_finds_nested_receipt(tmp_path, monkeypatch):
     row, = report["rows"]
     assert row["reference_status"] == "PDF reference candidate"
     assert row["receipts"] == [{"file": "receipts/october/receipt.pdf", "page": 1}]
+
+
+def test_text_costs_amounts_match_statement_items(tmp_path):
+    books = tmp_path/"spreadsheet"
+    books.mkdir()
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Costs"
+    for _ in range(3):
+        sheet.append([""])
+    sheet.append(["Date", "Supplier", "Ref / Inv", "Amount (GBP)"])
+    sheet.append(["2026-10-03", "London Direct Online", "CD-0118", "£84.00"])
+    sheet.append(["2026-10-03", "London Direct Online", "CD-0119", "1,092.00"])
+    book.save(books/"costs.xlsx")
+
+    report = cross_check(tmp_path, tmp_path, tmp_path/"cache")
+
+    for row, amount in zip(report["rows"], (84, 1092), strict=True):
+        item = {"date": "2026-10-03", "payee": "London Direct Online", "amount": amount}
+        assert workbook_rows(item, report) == [row]
