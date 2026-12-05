@@ -2,7 +2,8 @@ import re
 from datetime import datetime
 from email import policy
 from email.parser import BytesParser
-from email.utils import parsedate_to_datetime
+from email.utils import parsedate_to_datetime, parseaddr
+from html.parser import HTMLParser
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -10,30 +11,71 @@ from .find import item_from
 from .records import document, key, matches, mismatch, safe_path, source
 
 LONDON = ZoneInfo("Europe/London")
-CHAT = re.compile(r"^\[(\d{2}/\d{2}/\d{4}, \d{2}:\d{2}:\d{2})\] ([^:]+): (.*)$")
+CHAT = re.compile(r"^(?:\[(?P<ios>\d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}(?::\d{2})?)\] |(?P<android>\d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}(?::\d{2})?) - )(?P<sender>[^:]+): (?P<body>.*)$")
 ATTACHED = re.compile(r"<attached:\s*([^>]+)>", re.I)
 IMAGE_FORMATS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".pdf"}
 AMOUNT = re.compile(r"£\s*([\d,]+(?:\.\d{1,2})?)")
 CORRECTION = re.compile(r"^(?:actually\b|correction\b|sorry[,!]|wait[,!]|scratch that\b|i take that back\b)", re.I)
 
 
-def chat_rows(path):
+def decode_text(data):
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252")
+
+
+class EmailHTML(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.hidden = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "head"}:
+            self.hidden = tag
+        elif tag in {"p", "div", "br", "li"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == self.hidden:
+            self.hidden = None
+        elif tag in {"p", "div", "li"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def chat_rows(path, warn=lambda *_: None):
     rows = []
-    for n, line in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+    active = None
+    for n, line in enumerate(decode_text(path.read_bytes()).splitlines(), 1):
         line = line.replace("\u200e", "").replace("\u202f", " ")
         m = CHAT.fullmatch(line)
         if m:
-            stamp = datetime.strptime(m[1], "%d/%m/%Y, %H:%M:%S").replace(tzinfo=LONDON).isoformat()
-            if rows and rows[-1][:2] == [stamp, m[2]] and ATTACHED.search(rows[-1][2]):
-                rows[-1][2] += "\n" + m[3]
+            raw_stamp = m["ios"] or m["android"]
+            fmt = "%d/%m/%Y, %H:%M:%S" if raw_stamp.count(":") == 2 else "%d/%m/%Y, %H:%M"
+            try:
+                stamp = datetime.strptime(raw_stamp, fmt).replace(tzinfo=LONDON).isoformat()
+            except ValueError:
+                warn(path, f"line {n}: invalid WhatsApp timestamp {raw_stamp}")
+                active = None
+                continue
+            if active and active[:2] == [stamp, m["sender"]] and ATTACHED.search(active[2]):
+                active[2] += "\n" + m["body"]
             else:
-                rows.append([stamp, m[2], m[3], n])
-        elif rows:
-            rows[-1][2] += "\n" + line
+                active = [stamp, m["sender"], m["body"], n]
+                rows.append(active)
+        elif active:
+            active[2] += "\n" + line
     return rows
 
 
-def wa_message(root, path, row, transcripts):
+def wa_message(root, path, row, transcripts, warn):
     stamp, sender, raw, n = row
     attachments, transcript = [], None
     for name in ATTACHED.findall(raw):
@@ -41,8 +83,12 @@ def wa_message(root, path, row, transcripts):
         if asset:
             attachments.append(source(root, asset)["file"])
         stem = Path(name).stem
-        if stem in transcripts and Path(name).suffix.lower() in {".opus", ".ogg", ".m4a"}:
-            transcript = transcripts[stem]
+        if Path(name).suffix.lower() in {".opus", ".ogg", ".m4a"}:
+            transcript = transcripts.get(stem)
+            if not transcript:
+                warn(path, f"line {n}: missing transcript for {name}")
+        elif not asset:
+            warn(path, f"line {n}: missing attachment {name}")
     body = ATTACHED.sub("", raw).strip()
     channel = "voice_note" if transcript else "whatsapp"
     ident = "wa-" + key(f"{stamp}\n{sender}\n{raw.strip()}")
@@ -50,7 +96,7 @@ def wa_message(root, path, row, transcripts):
             "source": source(root, path, line=n), "timestamp": stamp, "sender": sender,
             "recipients": [], "body": body, "subject": None, "attachments": attachments,
             "transcript_file": source(root, transcript)["file"] if transcript else None,
-            "transcript": transcript.read_text(encoding="utf-8").strip() if transcript else None,
+            "transcript": decode_text(transcript.read_bytes()).strip() if transcript else None,
             "asset_files": []}
 
 
@@ -62,8 +108,12 @@ def email_message(root, path, cache):
         return None
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=LONDON)
-    plain = mail.get_body(preferencelist=("plain",))
-    body = plain.get_content().strip() if plain else ""
+    body_part = mail.get_body(preferencelist=("plain", "html"))
+    body = body_part.get_content().strip() if body_part else ""
+    if body_part and body_part.get_content_subtype() == "html":
+        html = EmailHTML()
+        html.feed(body)
+        body = "".join(html.parts).strip()
     mid = str(mail["Message-ID"] or key(path.read_bytes()))
     assets = []
     for part in mail.iter_attachments():
@@ -83,25 +133,50 @@ def email_message(root, path, cache):
             "transcript_file": None, "transcript": None, "asset_files": assets}
 
 
-def collect(root, cache, cutoff, contact, as_of):
+def collect(root, cache, cutoff, contact, as_of, contact_email=None, warnings=None):
     inbound = root / "this-week/larkhall"
+    def warn(path, detail):
+        if warnings is not None:
+            warnings.append(f"{path.relative_to(root)}: {detail}")
+
     transcripts = {p.stem: p for p in sorted((inbound/"transcripts").rglob("*.txt"))}
-    seen, referenced = {}, set()
+    seen, referenced, incomplete_folders = {}, set(), set()
     for path in sorted((inbound/"whatsapp").rglob("*.txt")):
-        for row in chat_rows(path):
+        try:
+            rows = chat_rows(path, warn)
+        except (OSError, UnicodeError) as exc:
+            warn(path, f"cannot read WhatsApp export ({exc})")
+            rows = []
+        if not rows:
+            warn(path, "no readable WhatsApp messages")
+            incomplete_folders.add(path.parent)
+        for row in rows:
             for name in ATTACHED.findall(row[2]):
-                referenced.add(name)
-            if row[1].casefold() == contact.casefold() and datetime.fromisoformat(row[0]) > cutoff:
-                msg = wa_message(root, path, row, transcripts)
+                referenced.add((path.parent, name))
+            if datetime.fromisoformat(row[0]) > cutoff and row[1].casefold() != "fiona keane":
+                try:
+                    msg = wa_message(root, path, row, transcripts, warn)
+                except (OSError, UnicodeError) as exc:
+                    warn(path, f"line {row[3]}: cannot read reply or transcript ({exc})")
+                    continue
+                msg["untrusted_sender"] = row[1].casefold() != contact.casefold()
                 prior = seen.get(msg["id"])
                 if not prior or (msg["attachments"] and not prior["attachments"]):
                     seen[msg["id"]] = msg
     for path in sorted(inbound.rglob("*.eml")):
-        msg = email_message(root, path, cache)
-        if msg and datetime.fromisoformat(msg["timestamp"]) > cutoff:
+        try:
+            msg = email_message(root, path, cache)
+        except (OSError, ValueError, LookupError) as exc:
+            warn(path, f"cannot read email ({exc})")
+            continue
+        if not msg or not msg["sender"]:
+            warn(path, "email needs a valid Date and From header")
+        elif datetime.fromisoformat(msg["timestamp"]) > cutoff:
+            msg["untrusted_sender"] = bool(contact_email and parseaddr(msg["sender"])[1].casefold() != contact_email.casefold())
             seen[msg["id"]] = msg
     for path in sorted(inbound.rglob("*")):
-        if path.is_file() and path.suffix.lower() in IMAGE_FORMATS and path.name not in referenced:
+        if (path.is_file() and path.suffix.lower() in IMAGE_FORMATS and path.parent not in incomplete_folders
+                and (path.parent, path.name) not in referenced):
             path_ref = source(root, path)
             ident = "upload-" + key(path.read_bytes())
             seen[ident] = {"id": ident, "client": "larkhall", "channel": "whatsapp", "source": path_ref,
@@ -190,8 +265,8 @@ def advice_item(msg, quote, run_at, type_="advice"):
 
 def same_explanation(first, second):
     def purpose(text):
-        text = re.split(r"\bwas for\b", text.casefold(), maxsplit=1)[-1]
-        return set(re.findall(r"[a-z]+", text)) - {"a", "an", "the", "our", "same", "it"}
+        parts = re.split(r"\bwas for\b", text.casefold(), maxsplit=1)
+        return set(re.findall(r"[a-z]+", parts[1])) - {"a", "an", "the", "our", "same", "it"} if len(parts) == 2 else set()
     earlier, later = purpose(first), purpose(second)
     return first.casefold() == second.casefold() or (
         bool(earlier and later) and {"not", "no", "never"} & earlier == {"not", "no", "never"} & later
@@ -206,6 +281,11 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
     seen_media = set()
     for msg in messages:
         text = msg["transcript"] or msg["body"]
+        if msg.get("untrusted_sender"):
+            state.setdefault("flagged_replies", []).append({
+                "sender": msg["sender"], "source": msg["source"], "text": text,
+            })
+            continue
         low = text.casefold()
         mentioned = mentions(items, text)
         paths = [(root, path, name) for name in msg["attachments"]
@@ -219,6 +299,8 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                     continue
                 seen_media.add(digest)
                 doc = document(base, path, cache)
+                if not doc:
+                    state.setdefault("ingestion_warnings", []).append(f"{proof}: attachment is unreadable or not documentary proof.")
                 linked = [i for i in items if i["status"] in {"open", "review", "waiting_on_us"} and doc
                           and doc["is_receipt"] and matches(i, doc)]
                 if len(linked) == 1:
@@ -234,14 +316,20 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                     item["next_action"] = None
                     item["proposed"] = None
                     transition(item, "cleared", "Receipt total, date and card or merchant match the statement.", run_at)
-                elif mentioned:
-                    for item in mentioned:
+                else:
+                    candidates = mentioned
+                    if not candidates and doc and doc["is_receipt"]:
+                        exact_amount_card = [i for i in items if i["status"] == "open" and i["amount"] == doc["total"]
+                                             and i["card"] and i["card"] == doc.get("card")]
+                        if len(exact_amount_card) == 1:
+                            candidates = exact_amount_card
+                    if not candidates:
+                        extras.append(advice_item(msg, text or "Document attachment did not match an open item.", run_at, "unrelated"))
+                    for item in candidates:
                         if item["status"] != "open":
                             continue
                         item["answers"].append(answer(msg, "document", text))
                         item["next_action"] = mismatch(item, doc)
-                else:
-                    extras.append(advice_item(msg, text or "Document attachment did not match an open item.", run_at, "unrelated"))
             continue
         if re.search(r"\b(can|could|should|may)\s+i\s+(?:take|claim|accept|deduct|sign)\b|forwarded message", low):
             email_ref = re.search(r"\bemail\b", low) and msg["channel"] != "email"
