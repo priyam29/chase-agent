@@ -137,22 +137,28 @@ def run(root, out, cache, step="run", period="26A3", include_replies=True):
         return state, outbox
 
 
-def refresh_drafts(state, outbox, follow_up, propose=True):
+def refresh_drafts(state, outbox, follow_up, propose=True, *, retry_reminder=None):
     inactive = {"draft", "suspended"}
     history = {m["id"]: m for m in outbox if m["status"] not in inactive}
     pending = draft(state, follow_up) if propose else []
     facts_first = any(m["kind"] == "facts_reply" and m["status"] in {"draft", "delivery_uncertain"}
                       for m in [*history.values(), *pending])
     suspended = [{**m, "status": "suspended"} for m in outbox
-                 if m["status"] in inactive and m["kind"] != "facts_reply" and m.get("edited_at")] if facts_first else []
+                 if m["status"] in inactive and m["kind"] != "facts_reply"
+                 and (m.get("edited_at") or m["kind"] == "reminder")] if facts_first else []
+    queued = retry_reminder or next((m for m in outbox if m["status"] in inactive and m["kind"] == "reminder"), None)
+    if propose and queued:
+        items = [i for i in state["items"] if message_covers(i, queued) and i["status"] == "open"]
+        if items:
+            replacement = reminder(state, items, queued["resolved_at"] if retry_reminder else queued["drafted_at"])
+            if facts_first and retry_reminder:
+                suspended.append({**replacement, "status": "suspended"})
+            elif not facts_first:
+                pending = [replacement]
+        elif retry_reminder and not facts_first:
+            pending = []
     if any(m["status"] == "delivery_uncertain" for m in history.values()):
         pending = []
-    elif propose and not facts_first:
-        queued = next((m for m in outbox if m["status"] in inactive and m["kind"] == "reminder"), None)
-        if queued:
-            items = [i for i in state["items"] if message_covers(i, queued) and i["status"] == "open"]
-            if items:
-                pending = [reminder(state, items, queued["drafted_at"])]
     for m in pending:
         while (prior := history.get(m["id"])) and prior["status"] == "failed":
             m["id"] = "out-" + key(m["id"] + prior["resolved_at"])
@@ -344,4 +350,5 @@ def resolve_delivery(out, ident, *, delivered, reviewer):
         append(out, {"at": at, "who": reviewer, "action": "resolve_delivery", "item_id": None,
                      "message_id": ident, "from_status": "delivery_uncertain", "to_status": msg["status"],
                      "note": "Reviewer confirmed delivery." if delivered else "Reviewer confirmed non-delivery."})
-        write_outputs(out, state, refresh_drafts(state, outbox, msg["kind"] != "chase"))
+        retry_reminder = msg if not delivered and msg["kind"] == "reminder" else None
+        write_outputs(out, state, refresh_drafts(state, outbox, msg["kind"] != "chase", retry_reminder=retry_reminder))
