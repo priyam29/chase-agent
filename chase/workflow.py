@@ -159,6 +159,12 @@ def refresh_drafts(state, outbox, follow_up, propose=True, *, retry_reminder=Non
             pending = []
     if any(m["status"] == "delivery_uncertain" for m in history.values()):
         pending = []
+    if len(pending) == 1 and pending[0]["kind"] == "follow_up":
+        saved = next((m for m in outbox if m["status"] in inactive and m["kind"] == "chase"
+                      and m.get("edited_at") and m["transaction_ids"] == pending[0]["transaction_ids"]), None)
+        if saved and not any(a["type"] != "question" for i in state["items"] if message_covers(i, saved)
+                             for a in i["answers"]):
+            pending = draft(state, False)
     for m in pending:
         while (prior := history.get(m["id"])) and prior["status"] == "failed":
             m["id"] = "out-" + key(m["id"] + prior["resolved_at"])
@@ -203,7 +209,7 @@ def message_covers(item, msg):
 
 
 def chase_status(item, outbox):
-    messages = [m for m in outbox if message_covers(item, m)]
+    messages = [m for m in outbox if m["status"] != "suspended" and message_covers(item, m)]
     sent = sorted((m for m in messages if m["status"] == "sent" and m["kind"] != "facts_reply"),
                   key=lambda m: m["sent_at"])
     latest = max(messages, key=lambda m: m.get("sent_at") or m.get("attempted_at") or m["drafted_at"], default=None)
