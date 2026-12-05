@@ -65,7 +65,7 @@ def chat_rows(path, warn=lambda *_: None):
                 warn(path, f"line {n}: invalid WhatsApp timestamp {raw_stamp}")
                 active = None
                 continue
-            if active and active[:2] == [stamp, m["sender"]] and ATTACHED.search(active[2]):
+            if m["ios"] and active and active[:2] == [stamp, m["sender"]] and ATTACHED.search(active[2]):
                 active[2] += "\n" + m["body"]
             else:
                 active = [stamp, m["sender"], m["body"], n]
@@ -183,7 +183,8 @@ def collect(root, cache, cutoff, contact, as_of, contact_email=None, warnings=No
                            "timestamp": as_of, "sender": "Unattributed upload", "recipients": [],
                            "subject": None, "body": "", "attachments": [path_ref["file"]],
                            "transcript": None, "transcript_file": None, "asset_files": []}
-    return sorted(seen.values(), key=lambda m: (datetime.fromisoformat(m["timestamp"]), m["id"]))
+    return sorted(seen.values(), key=lambda m: (datetime.fromisoformat(m["timestamp"]), m["source"]["file"],
+                                                m["source"].get("line", 0), m["id"]))
 
 
 def transition(item, status, why, at, by="agent"):
