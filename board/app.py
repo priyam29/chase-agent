@@ -7,7 +7,8 @@ from pathlib import Path
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from chase.find import day, money
+from chase.ask import draft
+from chase.find import day, find, money
 from chase.records import extract, key, load, safe_path
 from chase.workflow import approve_send, decide, events, run, settings, summarize
 
@@ -70,17 +71,19 @@ def inbound_upload(files):
         path.write_bytes(upload.getvalue())
 
 
-def trigger(import_replies=True, files=None):
+def trigger(files=None):
     try:
         inbound_upload(files)
         with st.spinner("Checking statements and receipt evidence…"):
-            run(ROOT, OUT, CACHE, include_replies=import_replies)
-        st.session_state.notice = "Inbox processed." if import_replies else "Showing the quarter before client replies."
+            run(ROOT, OUT, CACHE)
+        st.session_state.before_replies = False
+        st.session_state.notice = "Inbox processed."
         st.rerun()
     except (ValueError, OSError, RuntimeError) as exc:
         st.error(str(exc))
 
 
+preview = st.session_state.get("before_replies", False)
 with st.sidebar:
     st.markdown('<div class="kk-brand">Keane &amp; Keith<span style="color:#b6caa0">.</span></div>'
                 '<div class="kk-side">Practice workspace</div>', unsafe_allow_html=True)
@@ -89,24 +92,28 @@ with st.sidebar:
     st.divider()
     if st.button("Process this-week replies", width="stretch", type="primary"):
         trigger()
-    if st.button("View before replies", width="stretch"):
-        trigger(False)
+    if st.button("Return to live board" if preview else "View before replies", width="stretch"):
+        st.session_state.before_replies = not preview
+        st.rerun()
     with st.expander("Upload new replies"):
         uploads = st.file_uploader("WhatsApp exports, email, transcript or proof",
                                    type=["txt", "eml", "pdf", "jpg", "jpeg", "png", "webp", "tif", "tiff"],
                                    accept_multiple_files=True)
         if st.button("Import and process", disabled=not uploads, width="stretch"):
-            trigger(True, uploads)
+            trigger(uploads)
     st.divider()
     st.caption("SYNTHETIC DATA · TEST WORKSPACE")
     st.caption("No automatic sending. A reviewer must approve every message.")
 
-if not (OUT/"open_items.json").exists():
-    trigger()
-    st.stop()
-
-state = load(OUT/"open_items.json", {})
-outbox = load(OUT/"outbox.json", [])
+if preview:
+    state, _, _ = find(ROOT, CACHE)
+    outbox = draft(state, False)
+else:
+    if not (OUT/"open_items.json").exists():
+        trigger()
+        st.stop()
+    state = load(OUT/"open_items.json", {})
+    outbox = load(OUT/"outbox.json", [])
 p = state["period"]
 run_date = datetime.fromisoformat(state["run_at"])
 remaining = (date.fromisoformat(p["due"]) - run_date.date()).days
@@ -120,6 +127,8 @@ st.markdown(f"""
 </div>""", unsafe_allow_html=True)
 if notice := st.session_state.pop("notice", None):
     st.toast(notice)
+if preview:
+    st.info("Before replies · Read-only preview. Existing decisions, advice handoffs and sent messages are unchanged.")
 
 for col, count, label, detail, tone in zip(st.columns(4), summarize(state, outbox),
     ("Needs you", "Cleared overnight", "Waiting on Maya", "Messages to approve"),
@@ -210,7 +219,7 @@ def item_detail(item, expanded=False):
 
 
 def action_button(item, label, action, primary=True):
-    if st.button(label, key=f"{item['id']}-{action}", type="primary" if primary else "secondary"):
+    if not preview and st.button(label, key=f"{item['id']}-{action}", type="primary" if primary else "secondary"):
         try:
             decide(OUT, item["id"], action)
             st.session_state.notice = f"Recorded: {label}."
@@ -219,7 +228,10 @@ def action_button(item, label, action, primary=True):
             st.error(str(exc))
 
 
-heading("Messages to approve", "TOM  /  Read the draft and approve it before anything leaves the firm.")
+if preview:
+    heading("Initial chase preview", "This example draft cannot be edited or sent.")
+else:
+    heading("Messages to approve", "TOM  /  Read the draft and approve it before anything leaves the firm.")
 drafts = [m for m in outbox if m["status"] == "draft"]
 for m in drafts:
     with st.container(border=True):
@@ -229,6 +241,8 @@ for m in drafts:
         st.markdown(f"**To: {m['to']}**")
         st.markdown(f'<div class="kk-msg">{escape(m["text"])}</div>', unsafe_allow_html=True)
         text = m["text"]
+        if preview:
+            continue
         if m["kind"] != "facts_reply":
             with st.expander("Edit draft"):
                 text = st.text_area("Message", text, height=185, key=f"{m['id']}-edit")
@@ -300,6 +314,8 @@ if state["internal_items"]:
         st.dataframe([{"Date": i["date"], "Payee": i["payee"], "Amount": money(i["amount"]), "Reason": i["why"],
                        "Source": i["source"]["file"] + " · " + " / ".join(f"{k} {v}" for k, v in i["source"].items() if k != "file")}
                       for i in state["internal_items"]], hide_index=True)
+if preview:
+    st.stop()
 with st.expander("Audit log and working papers"):
     if trail := events(OUT):
         st.dataframe(trail, hide_index=True)

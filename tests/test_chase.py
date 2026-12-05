@@ -169,3 +169,32 @@ def test_board_golden_and_review_button(tmp_path, cache, monkeypatch):
     next(button for button in app.button if button.label == "Approve").click().run()
     assert not app.exception
     assert any("Needs you</span><strong>1" in block.value for block in app.markdown)
+
+
+def test_board_preview_cannot_reset_live_decisions_or_send_drafts(tmp_path, cache, monkeypatch):
+    out = tmp_path/"board-out"
+    monkeypatch.setenv("CHASE_OUT", str(out))
+    monkeypatch.setenv("CHASE_CACHE", str(cache))
+    monkeypatch.setenv("CHASE_SENDER", "local")
+    app = AppTest.from_file(str(ROOT/"board/app.py"), default_timeout=30).run()
+
+    def click(label):
+        next(button for button in app.button if button.label == label).click().run()
+        assert not app.exception
+
+    click("Move to advice")
+    click("Approve and send")
+    snapshot = {file.name: file.read_bytes() for file in out.iterdir() if file.is_file()}
+    assert json.loads(snapshot["advice_handoff.json"])
+    assert len(snapshot["local-delivery.jsonl"].splitlines()) == 1
+
+    click("View before replies")
+    assert any("Waiting on Maya</span><strong>7" in block.value for block in app.markdown)
+    assert all(button.label != "Approve and send" for button in app.button)
+    assert {file.name: file.read_bytes() for file in out.iterdir() if file.is_file()} == snapshot
+
+    click("Return to live board")
+    assert any("Waiting on Maya</span><strong>4" in block.value for block in app.markdown)
+    assert any("Cleared overnight</span><strong>2" in block.value for block in app.markdown)
+    assert all(button.label != "Approve and send" for button in app.button)
+    assert {file.name: file.read_bytes() for file in out.iterdir() if file.is_file()} == snapshot
