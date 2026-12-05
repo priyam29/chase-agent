@@ -5,6 +5,7 @@ from datetime import datetime
 
 import pytest
 from streamlit.testing.v1 import AppTest
+from streamlit.testing.v1.errors import AppTestError
 
 from chase.ask import facts_text, facts_valid
 from chase.find import find
@@ -207,8 +208,9 @@ def test_board_preview_cannot_reset_live_decisions_or_send_drafts(tmp_path, cach
         assert next(button for button in app.sidebar.button if button.label == label).disabled
     assert app.sidebar.get("file_uploader")[0].proto.disabled
     assert any("Return to the live board" in caption.value for caption in app.sidebar.caption)
-    click("Process this-week replies")
-    click("Import and process")
+    for label in ("Process this-week replies", "Import and process"):
+        with pytest.raises(AppTestError, match="Cannot update a disabled button"):
+            click(label)
     assert any(button.label == "Return to live board" for button in app.sidebar.button)
     assert not list((pack/"this-week").rglob("preview.txt"))
     assert {file.name: file.read_bytes() for file in out.iterdir() if file.is_file()} == snapshot
