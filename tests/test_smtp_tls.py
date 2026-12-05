@@ -6,6 +6,7 @@ from chase.send import EmailSender
 
 def test_smtp_verifies_certificate_and_hostname(monkeypatch):
     monkeypatch.setenv("TEST_RECIPIENT", "team@example.com")
+    monkeypatch.setenv("TEST_RECIPIENT_ALLOWLIST", "team@example.com")
     monkeypatch.setenv("SMTP_FROM", "chase@example.com")
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     monkeypatch.delenv("SMTP_USER", raising=False)

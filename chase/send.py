@@ -14,6 +14,7 @@ class Sender(Protocol):
 
 
 class LocalSender:
+    destination = "Local test outbox"
     def __init__(self, out):
         self.path = out / "local-delivery.jsonl"
 
@@ -29,17 +30,23 @@ class LocalSender:
 
 
 def recipient():
-    target = os.environ.get("TEST_RECIPIENT", "").strip()
-    if not target or target.casefold().endswith(".test") or "\n" in target or "\r" in target:
-        raise ValueError("Set TEST_RECIPIENT to a test inbox or phone you control; .test addresses are refused.")
+    target = os.environ.get("TEST_RECIPIENT", "").strip().removeprefix("whatsapp:")
+    allowlist = {v.strip().removeprefix("whatsapp:") for v in os.environ.get("TEST_RECIPIENT_ALLOWLIST", "").split(",")}
+    if not target or target.casefold().endswith(".test") or target not in allowlist:
+        raise ValueError("Set TEST_RECIPIENT to an explicitly allowlisted test inbox or phone; .test addresses are not delivered.")
     return target
 
 
 class EmailSender:
-    def send(self, message):
+    @property
+    def destination(self):
         target = recipient()
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", target):
+        if not re.fullmatch(r"[^@,;<>\s]+@[^@,;<>\s]+\.[^@,;<>\s]+", target):
             raise ValueError("TEST_RECIPIENT must be one test inbox.")
+        return target
+
+    def send(self, message):
+        target = self.destination
         mail = EmailMessage()
         mail["Subject"] = "[Chase Agent test] Approved WhatsApp draft"
         mail["From"] = os.environ["SMTP_FROM"]
@@ -50,15 +57,20 @@ class EmailSender:
             if os.environ.get("SMTP_USER"):
                 smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
             smtp.send_message(mail)
-        return "Configured test inbox"
+        return target
 
 
 class WhatsAppSender:
-    def send(self, message):
-        import base64
-        target = recipient().removeprefix("whatsapp:")
+    @property
+    def destination(self):
+        target = recipient()
         if not re.fullmatch(r"\+[1-9]\d{7,14}", target):
             raise ValueError("TEST_RECIPIENT must be one E.164 test phone.")
+        return target
+
+    def send(self, message):
+        import base64
+        target = self.destination
         sid, token = os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"]
         if not re.fullmatch(r"AC[0-9a-fA-F]{32}", sid):
             raise ValueError("TWILIO_ACCOUNT_SID is invalid.")
@@ -69,7 +81,7 @@ class WhatsAppSender:
                                          data=data, headers={"Authorization": f"Basic {auth}"})
         with urllib.request.urlopen(request, timeout=15) as response:
             response.read()
-        return "Configured WhatsApp sandbox"
+        return target
 
 
 def selected_sender(out):
