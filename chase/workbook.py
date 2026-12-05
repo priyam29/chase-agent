@@ -3,6 +3,7 @@
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 from openpyxl import load_workbook
@@ -59,8 +60,8 @@ def cross_check(root, folder, cache):
     for path in books:
         try:
             report["rows"].extend(list(read_rows(root, path)))
-        except (OSError, ValueError, KeyError, BadZipFile, InvalidFileException) as exc:
-            report["warnings"].append(f"{source(root, path)['file']}: couldn't read Costs rows ({exc}).")
+        except (OSError, ValueError, KeyError, BadZipFile, InvalidFileException, ParseError) as exc:
+            report["warnings"].append(f"{source(root, path)['file']}: Costs cross-check unavailable ({exc}).")
     receipts = {}
     for path in sorted((folder/"receipts").glob("*.pdf")):
         try:

@@ -1,6 +1,29 @@
+from io import BytesIO
+from zipfile import ZipFile
+
 from openpyxl import Workbook
 
 from chase.workbook import cross_check, workbook_rows
+
+
+def test_malformed_costs_sheet_warns_instead_of_raising(tmp_path):
+    books = tmp_path/"spreadsheet"
+    books.mkdir()
+    book = Workbook()
+    book.active.title = "Costs"
+    original = BytesIO()
+    book.save(original)
+    with ZipFile(original) as source, ZipFile(books/"costs.xlsx", "w") as malformed:
+        for name in source.namelist():
+            data = b"<worksheet><sheetData></worksheet>" if name == "xl/worksheets/sheet1.xml" else source.read(name)
+            malformed.writestr(name, data)
+
+    report = cross_check(tmp_path, tmp_path, tmp_path/"cache")
+
+    assert report["rows"] == []
+    assert len(report["warnings"]) == 1
+    assert "spreadsheet/costs.xlsx" in report["warnings"][0]
+    assert "unavailable" in report["warnings"][0].lower()
 
 
 def test_reference_cross_check_preserves_sheet_row_and_pdf_page(tmp_path, monkeypatch):
