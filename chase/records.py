@@ -206,7 +206,7 @@ def document(root, path, cache):
     lines = [s.strip() for s in content.splitlines() if s.strip()]
     if not lines:
         return None
-    if (any(re.search(r"(?:^|\s{2,})(?:(?:estimate|quote|quotation)(?=\s*(?:$|[:#]|\d|(?:no\.?|number|reference)\b))|pro[\s-]?forma\b)", line, re.I)
+    if (any(re.search(r"(?:^|\s{2,})(?:(?:invoice\s+)?(?:estimate|quote|quotation)(?=\s*(?:$|[:#]|\d|(?:no\.?|number|reference)\b))|pro[\s-]?forma\b)", line, re.I)
             for line in lines)
             or re.search(r"\bnot\s+(?:an?\s+)?(?:invoice|receipt)\b|\bno\s+payment\s+(?:received|taken)\b", content, re.I)):
         return None
