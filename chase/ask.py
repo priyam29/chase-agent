@@ -1,3 +1,4 @@
+from . import pawa
 from .find import day, money, subject
 from .records import key
 
@@ -42,6 +43,7 @@ def message(state, kind, items, text, context=""):
     ident = "out-" + key(f"{kind}\n{text}\n{ids}\n{context}")
     return {"id": ident, "to": state["contact"], "channel": "whatsapp", "status": "draft", "kind": kind,
             "item_ids": ids, "transaction_ids": [i["transaction_id"] for i in items],
+            "sources": [{"item_id": i["id"], **i["source"]} for i in items],
             "text": text, "drafted_at": state["run_at"], "approved_by": None,
             "sent_at": None}
 
@@ -66,11 +68,13 @@ def draft(state, follow_up):
              if follow_up else "Hi Maya, could you help us check these payments?")
     if follow_up:
         proof = [a for i in chase_items for a in i["answers"]]
-        progress = sum(i["status"] in {"cleared", "review", "closed"} for i in chase_items)
-        if progress and any(a["channel"] == "voice_note" for a in proof) and any(a.get("attachment", "").lower().endswith((".jpg", ".jpeg", ".png")) for a in proof):
-            intro = (f"Hi Maya, thanks for the photos and the voice note. "
-                     f"That's {progress} of {len(chase_items)} sorted. Just {len(waiting)} left:")
-    questions = []
+        matched = sum(i["status"] == "cleared" or (i["status"] == "closed" and i["history"][-1]["from"] == "cleared")
+                      for i in chase_items)
+        if matched and any(a["channel"] == "voice_note" for a in proof) and any(a.get("attachment", "").lower().endswith((".jpg", ".jpeg", ".png")) for a in proof):
+            intro = (f"Hi Maya, thanks for the photos and the voice note. We matched {matched} "
+                     f"{'receipt' if matched == 1 else 'receipts'}. No reply needed for "
+                     f"{len(chase_items) - len(waiting)} of {len(chase_items)} right now. Could you check these {len(waiting)}?")
+    questions, slots = [], []
     for n, item in enumerate(intake, 1):
         if item.get("reask"):
             question = item["question"]
@@ -83,5 +87,10 @@ def draft(state, follow_up):
         else:
             question = item["question"]
         questions.append(f"{n}. {question}")
+        if pawa.enabled() and (slot := pawa.exception_slot(item, question, subject(item), n)):
+            slots.append(slot)
     text = f"{intro}\n\n" + "\n".join(questions) + "\n\nA photo or a one-line reply is perfect. Thanks! Fiona"
-    return [message(state, "follow_up" if follow_up else "chase", intake, text)]
+    msg = message(state, "follow_up" if follow_up else "chase", intake, text)
+    if slots:
+        msg["ai_review"] = {"slots": slots, "request": pawa.request(slots)}
+    return [msg]

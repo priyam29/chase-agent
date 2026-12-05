@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import pawa
 from .ask import draft, facts_valid, pending_question, reminder
 from .find import find, subject
 from .read import apply_replies, collect, same_explanation, transition
@@ -73,7 +74,13 @@ def write_outputs(out, state, outbox):
             resolution = (item["history"][-1]["why"] if item["status"] == "closed"
                           else item["next_action"] if item.get("reask")
                           else item["proposed"] or item["status"])
-            sink.writerow([item["id"], state["chase_sent_at"][:10], item["question"], "WhatsApp draft",
+            raised, how = state["chase_sent_at"][:10], "WhatsApp draft"
+            if item["kind"] == "not_chase_item":
+                first = item["answers"][0]
+                raised, how = first["at"][:10], f"Inbound {first['channel'].replace('_', ' ')}"
+            elif item.get("queue") == "additional":
+                raised, how = "", "Internal review (not chased)"
+            sink.writerow([item["id"], raised, item["question"], how,
                            "; ".join(a["at"] for a in item["answers"]), resolution])
 
 
@@ -113,6 +120,9 @@ def run(root, out, cache, step="run", period="26A3", include_replies=True):
         state, txs, docs = find(root, cache, period)
         trail = events(out)
         previous = load(out/"outbox.json", [])
+        for msg in previous:
+            if msg["status"] in {"draft", "suspended"} and msg.get("ai_outcome", {}).get("source_failed"):
+                del msg["ai_outcome"]
         messages = []
         if step in {"run", "read"} and include_replies:
             config = load(ROOT/"config/larkhall.json", {})
@@ -145,7 +155,7 @@ def refresh_drafts(state, outbox, follow_up, propose=True, *, retry_reminder=Non
                       for m in [*history.values(), *pending])
     suspended = [{**m, "status": "suspended"} for m in outbox
                  if m["status"] in inactive and m["kind"] != "facts_reply"
-                 and (m.get("edited_at") or m["kind"] == "reminder")] if facts_first else []
+                 and (m.get("edited_at") or m.get("ai_outcome") or m["kind"] == "reminder")] if facts_first else []
     queued = retry_reminder or next((m for m in outbox if m["status"] in inactive and m["kind"] == "reminder"), None)
     if propose and queued:
         eligible = {"open", "waiting_on_us"} if facts_first else {"open"}
@@ -162,7 +172,8 @@ def refresh_drafts(state, outbox, follow_up, propose=True, *, retry_reminder=Non
         pending = []
     if len(pending) == 1 and pending[0]["kind"] == "follow_up":
         saved = next((m for m in outbox if m["status"] in inactive and m["kind"] == "chase"
-                      and m.get("edited_at") and m["transaction_ids"] == pending[0]["transaction_ids"]), None)
+                      and (m.get("edited_at") or m.get("ai_outcome"))
+                      and m["transaction_ids"] == pending[0]["transaction_ids"]), None)
         if saved and not any(a["type"] != "question" for i in state["items"] if message_covers(i, saved)
                              for a in i["answers"]):
             pending = draft(state, False)
@@ -171,6 +182,9 @@ def refresh_drafts(state, outbox, follow_up, propose=True, *, retry_reminder=Non
             m["id"] = "out-" + key(m["id"] + prior["resolved_at"])
         previous = next((p for p in outbox if p["id"] == m["id"] and p["status"] in inactive
                          and p["transaction_ids"] == m["transaction_ids"]), None)
+        if previous and previous.get("ai_outcome"):
+            m.update(text=previous["text"], ai_outcome=previous["ai_outcome"])
+            m.pop("ai_review", None)
         if previous and previous.get("edited_at"):
             m.update({k: previous[k] for k in ("text", "original_text", "edited_at", "edited_by")})
     return [*history.values(), *suspended, *(m for m in pending if m["id"] not in history)]
@@ -253,6 +267,34 @@ def decide(out, ident, action):
         write_outputs(out, state, outbox)
 
 
+def review_draft_ai(root, out, cache, ident, reviewed_request, *, reviewer):
+    if not pawa.enabled() or not isinstance(reviewer, str) or not reviewer.strip():
+        raise ValueError("AI wording requires opt-in and an explicit reviewer.")
+    with lock(out):
+        state = load(out/"open_items.json", {})
+        outbox = load(out/"outbox.json", [])
+        msg = next((m for m in outbox if m["id"] == ident and m["status"] == "draft"), None)
+        review = msg.get("ai_review") if msg else None
+        if not review or msg.get("edited_at") or reviewed_request != review["request"]:
+            raise ValueError("The AI request is stale or the draft has been edited. Review the current draft.")
+        slots = review["slots"]
+        lines = msg["text"].splitlines()
+        if (pawa.request(slots) != reviewed_request or any(
+                f"{s['number']}. {s['fallback']}" not in lines for s in slots)):
+            raise ValueError("The reviewed request no longer matches the draft.")
+        accepted, issues, source_failed = pawa.reviewed_wording(root, cache, state, msg["item_ids"], slots, reviewed_request)
+        for slot in slots:
+            if question := accepted.get(slot["id"]):
+                index = lines.index(f"{slot['number']}. {slot['fallback']}")
+                lines[index] = f"{slot['number']}. {slot['prefix']}{question}"
+        msg["text"] = "\n".join(lines)
+        msg["ai_outcome"] = {"accepted": list(accepted), "for_fiona": issues, "source_failed": source_failed}
+        del msg["ai_review"]
+        append(out, {"at": now(), "who": reviewer, "action": "ai_draft_review", "message_id": ident,
+                     **msg["ai_outcome"]})
+        write_outputs(out, state, outbox)
+
+
 def save_draft(out, ident, text, *, editor):
     with lock(out):
         state = load(out/"open_items.json", {})
@@ -284,6 +326,8 @@ def approve_send(out, ident, text, *, approver=None, retry=False):
         if not msg or not text:
             raise ValueError("Select a current non-empty draft.")
         items = [i for i in state["items"] if i["id"] in msg["item_ids"]]
+        if msg.get("ai_outcome", {}).get("source_failed"):
+            raise ValueError("Check the statement sources and reprocess the inbox before sending.")
         if any(not message_covers(i, msg) for i in items):
             raise ValueError("The statement items changed. Process the inbox for a new draft.")
         if msg["kind"] == "facts_reply" and (not items or len(items) != len(msg["item_ids"]) or not facts_valid(items, text)):

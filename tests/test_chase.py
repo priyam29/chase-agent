@@ -44,6 +44,11 @@ def test_golden_workflow(tmp_path, cache):
     assert items[0]["source"] == {"file": "clients/larkhall/bank/2026-11.csv", "row": 31}
     assert items[1]["source"] == {"file": "clients/larkhall/bank/2026-10.csv", "row": 7}
     assert all(i["source"]["page"] == 1 and i["source"]["line"] > 1 for i in items[2:])
+    assert items[0]["workbook_rows"] == []
+    assert [i["workbook_rows"][0]["ref"] for i in items[1:]] == [
+        "CD-0118", "CD-0055", "CD-0075", "CD-0084", "CD-0101", "CD-0108",
+    ]
+    assert all(i["workbook_rows"][0]["reference_status"] == "no PDF reference match" for i in items[1:])
     state, messages = run(DEMO, out, cache)
     assert summarize(state, messages) == (2, 2, 4, 1)
     cash, london, first, second, *rest = state["items"]
@@ -65,6 +70,16 @@ def test_golden_workflow(tmp_path, cache):
     follow_up, = messages
     assert follow_up["status"] == "draft" and follow_up["kind"] == "follow_up"
     assert follow_up["item_ids"] == [f"LAR-26A3-{i}" for i in ("02", "03c", "03d", "03e")]
+    assert "We matched 2 receipts." in follow_up["text"]
+    assert follow_up["sources"] == [{"item_id": i["id"], **i["source"]} for i in state["items"]
+                                    if i["id"] in follow_up["item_ids"]]
+    examples = (ROOT/"docs/example-message-for-william.md").read_text(encoding="utf-8").split("```text\n")
+    assert [example.split("\n```")[0] for example in examples[1:]] == [initial[0]["text"], follow_up["text"]]
+    with (out/"queries_w5.csv").open() as file:
+        w5 = {row["#"]: row for row in csv.DictReader(file)}
+    assert (w5[steamline["id"]]["Raised"], w5[steamline["id"]]["Asked How"]) == ("2026-12-01", "Inbound email")
+    assert all(w5[i["id"]]["Asked How"] == "Internal review (not chased)"
+               for i in state["items"] if i.get("queue") == "additional")
     assert not (out/"local-delivery.jsonl").exists()
     paths = [out / name for name in ("open_items.json", "outbox.json", "decisions.jsonl", "digest.md", "queries_w5.csv")]
     snapshot = [path.read_bytes() for path in paths]
@@ -170,6 +185,8 @@ def test_board_golden_and_review_button(tmp_path, cache, monkeypatch):
     app = AppTest.from_file(str(ROOT/"board/app.py"), default_timeout=30).run()
     assert not app.exception
     assert any("Chase review desk" in block.value for block in app.markdown)
+    assert any("candidate, not proof" in expander.label for expander in app.expander)
+    assert any("sheet Costs · row" in caption.value for caption in app.caption)
     for text in ("Needs you</span><strong>2", "Cleared overnight</span><strong>2",
                  "Waiting on Maya</span><strong>4", "Messages to approve</span><strong>1"):
         assert any(text in block.value for block in app.markdown)

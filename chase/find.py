@@ -3,6 +3,7 @@ from datetime import date
 from decimal import Decimal
 
 from .records import ROOT, InputError, bank, card_pdf, evidence_index, extract, load, matches, similarity, source
+from .workbook import cross_check, workbook_rows
 
 
 def money(value):
@@ -155,10 +156,13 @@ def find(root, cache, period="26A3"):
             item.update(queue="additional", next_action="No matching evidence. Review separately from this chase batch.")
             items.append(item)
     statement_end = max(card_ends, default=None)
+    workbook = cross_check(root, current, cache)
+    for item in items:
+        item["workbook_rows"] = workbook_rows(item, workbook)
     return {"client": "larkhall", "client_name": cfg["client_name"], "contact": cfg["contact"],
             "period": {"start": p["start"], "end": p["end"], "vat_period": period, "due": p["due"]},
             "chase_sent_at": cfg["chase_sent_at"], "run_at": cfg["demo_run_at"],
             "items": items, "period_source": source(root, obligations_path, line=period_line),
-            "coverage_warnings": coverage,
+            "coverage_warnings": coverage, "workbook_check": workbook,
             "card_through": statement_end,
             "statement_gap": statement_end is None or statement_end < p["end"]}, txs, docs

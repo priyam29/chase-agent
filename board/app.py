@@ -10,13 +10,14 @@ import streamlit as st
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from chase import pawa
 from chase.ask import draft
 from chase.find import day, find, money
 from chase.read import CHAT, decode_text
 from chase.records import InputError, bank_text, extract, key, load, safe_path
 from chase.send import selected_sender
 from chase.workflow import (accepted_evidence, approve_send, chase_status, decide, events, nudge, resolve_delivery,
-                            run, save_draft, settings, summarize)
+                            review_draft_ai, run, save_draft, settings, summarize)
 
 st.set_page_config(page_title="Chase Desk · Keane & Keith", page_icon="☕", layout="wide")
 ROOT, OUT, CACHE = settings()
@@ -210,7 +211,7 @@ def heading(title, caption):
 
 def source_detail(loc, prefix):
     name = loc["file"]
-    loc_details = " · ".join(f"{k} {loc[k]}" for k in ("row", "page", "line") if loc.get(k))
+    loc_details = " · ".join(f"{k} {loc[k]}" for k in ("sheet", "row", "page", "line") if loc.get(k))
     st.caption(f"{name}" + (f" · {loc_details}" if loc_details else ""))
     if path := safe_path(ROOT, name):
         st.download_button("Download source file", path.read_bytes(), path.name,
@@ -232,7 +233,7 @@ def source_detail(loc, prefix):
             elif suffix == ".pdf":
                 pages = extract(path, CACHE).rstrip("\f").split("\f")
                 page = min(loc.get("page", 1), len(pages))
-                st.caption(f"Page {page} · extracted statement text")
+                st.caption(f"Page {page} · extracted PDF text")
                 st.code(pages[page - 1], language=None, wrap_lines=True)
             elif suffix == ".csv":
                 st.code(bank_text(path), language=None)
@@ -284,12 +285,32 @@ def item_title(item):
     return f"{money(item['amount'])} · {item['payee']}" if item["amount"] is not None else item["payee"]
 
 
+def workbook_entry(row, prefix):
+    st.caption(f"{row['ref'] or 'No reference'} · {row['reference_status']} · candidate, not proof")
+    source_detail(row["source"], prefix)
+    for idx, loc in enumerate(row["receipts"]):
+        source_detail(loc, f"{prefix}-candidate-{idx}")
+
+
+def workbook_item(item, prefix):
+    if item["amount"] is None:
+        return
+    rows = item.get("workbook_rows", [])
+    if not rows:
+        st.caption("Costs workbook: no matching row found.")
+    if len(rows) > 1:
+        st.caption("Several workbook rows could match this payment; review the sources.")
+    for idx, row in enumerate(rows):
+        workbook_entry(row, f"{prefix}-workbook-{idx}")
+
+
 def item_detail(item, expanded=False):
     ident = item["id"]
     with st.expander(f"{item_title(item)}  ·  {day(item['date'])}", expanded=expanded):
         st.markdown("**Question raised**")
         st.write(item["question"])
         source_detail(item["source"], ident)
+        workbook_item(item, ident)
         if item["answers"]:
             replies(item, detailed=True)
         if item["filled"]:
@@ -367,6 +388,18 @@ for m in drafts:
         message_preview.markdown(f'<div class="kk-msg">{escape(text)}</div>', unsafe_allow_html=True)
         if text != m["text"]:
             st.caption("Unsaved edits. Save to keep them after reloading.")
+        if (review := m.get("ai_review")) and pawa.enabled() and not m.get("edited_at"):
+            with st.expander("Review optional Codex wording request"):
+                st.caption("Only question wording is sent for drafting. Nothing is sent to Maya.")
+                st.code(review["request"], language=None, wrap_lines=True)
+                if st.button("Approve request and generate wording", key=f"{m['id']}-ai", disabled=text != m["text"]):
+                    try:
+                        review_draft_ai(ROOT, OUT, CACHE, m["id"], review["request"], reviewer="Fiona")
+                        del st.session_state[f"{m['id']}-edit"]
+                        st.session_state.notice = "AI wording reviewed. Nothing was sent to Maya."
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
         if st.button("Save draft", key=f"{m['id']}-save", disabled=not text or text == m["text"]):
             try:
                 save_draft(OUT, m["id"], text, editor="Tom")
@@ -384,7 +417,10 @@ for m in drafts:
                 st.caption(f"Waiting since Maya’s message on {asked_at:%d %b %Y at %H:%M %Z}.")
         if destination_error:
             st.error(destination_error)
-        if st.button("Approve and send", key=f"{m['id']}-send", type="primary", disabled=not destination):
+        source_failed = m.get("ai_outcome", {}).get("source_failed", False)
+        if source_failed:
+            st.warning("Check the statement sources and process replies again before sending.")
+        if st.button("Approve and send", key=f"{m['id']}-send", type="primary", disabled=not destination or source_failed):
             try:
                 via = approve_send(OUT, m["id"], text, approver="Tom")
                 st.session_state.notice = f"Approved and sent to {via}."
@@ -400,6 +436,14 @@ if not drafts:
 
 heading("Needs your decision", "FIONA  /  These items need judgement, not another automated match.")
 needs = [i for i in state["items"] if i["status"] in {"review", "fiona"}]
+for m in drafts:
+    if issues := m.get("ai_outcome", {}).get("for_fiona"):
+        with st.expander("Draft wording exceptions for Fiona"):
+            st.caption("Rule-based wording was kept for the affected questions.")
+            for issue in issues:
+                st.warning(f"{issue['id']}: {issue['reason']}")
+                if item := next((i for i in state["items"] if i["id"] == issue["id"]), None):
+                    source_detail(item["source"], f"{m['id']}-ai-issue-{item['id']}")
 if flagged := state.get("flagged_replies"):
     with st.expander(f"Unverified senders · {len(flagged)} flagged for Fiona"):
         for idx, reply in enumerate(flagged):
@@ -496,10 +540,30 @@ if additional:
     picker = st.selectbox("Inspect an additional open item", list(additional),
                           format_func=lambda ident: f"{day(additional[ident]['date'])} · {item_title(additional[ident])}")
     source_detail(additional[picker]["source"], f"additional-{picker}")
+    workbook_item(additional[picker], f"additional-{picker}")
     st.dataframe([{"Date": i["date"], "Payee": i["payee"], "Amount": money(i["amount"]),
                    "Status": i["status"], "Source": i["source"]["file"] + " · " +
                    " / ".join(f"{k} {v}" for k, v in i["source"].items() if k != "file")}
                   for i in additional.values()], hide_index=True)
+if cross_check := state.get("workbook_check"):
+    with st.expander("Workbook vs receipt discrepancies · candidate, not proof"):
+        st.caption("A missing PDF reference is not a finding of missing evidence. This check never clears a payment.")
+        for warning in cross_check["warnings"]:
+            st.warning(warning)
+        discrepancies = [row for row in cross_check["rows"] if len(row["receipts"]) != 1]
+        options = [(f"{row['supplier']} · {row['ref'] or 'no reference'} · row {row['source']['row']}", row)
+                   for row in discrepancies]
+        options += [(f"{row['ref']} · receipt reference not in Costs", row) for row in cross_check["unlisted_receipts"]]
+        if options:
+            idx = st.selectbox("Inspect a discrepancy", range(len(options)), format_func=lambda n: options[n][0])
+            row = options[idx][1]
+            if "source" in row:
+                workbook_entry(row, f"cross-check-{idx}")
+            else:
+                for page, loc in enumerate(row["receipts"]):
+                    source_detail(loc, f"cross-check-{idx}-{page}")
+        else:
+            st.caption("No workbook–receipt reference discrepancies found.")
 if state.get("period_source"):
     with st.expander("VAT deadline source"):
         source_detail(state["period_source"], "period-deadline")
