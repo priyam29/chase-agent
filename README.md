@@ -20,7 +20,7 @@ Open **http://localhost:8501**. No API key or internet access is needed after in
 1. **View before replies** shows seven numbered client-chase items. Expand any item to open its exact bank data row or card page and line.
 2. **Process this-week replies** produces **2 needing a decision, 2 cleared, 4 waiting on Maya, 1 follow-up draft**. Expand Vauxhall Packaging or London Barista Supply to see the photo and extracted VAT. Missing supplier VAT numbers remain flagged for Tom.
 3. **Approve** the cash-float explanation, or **Ask again** to return it to the chase. **Move to advice** sends the Steamline offer to the internal handoff file, not to the client.
-4. **Approve and send** an individual draft. By default it appears only in `data/out/local-delivery.jsonl`; no network request is made.
+4. Under **Waiting on Maya**, check what was sent and her last linked reply. Use **Nudge Maya** or **Nudge all waiting** to prepare one reminder in **Messages to approve**. Edit the message before **Approve and send**. By default delivery appears only in `data/out/local-delivery.jsonl`; no network request is made.
 
 ## Use a fresh inbox
 
@@ -38,9 +38,20 @@ For a facts-only draft, upload `fixtures/larkhall/wa_question.txt`. For another 
 
 Environment variables: `PACK_ROOT` (default `data/demo`), `CHASE_OUT` (default `data/out`) and `CHASE_CACHE` (default `data/cache`). Use a fresh `CHASE_OUT` for a clean demo or for a different period. Do not expose the local board directly to the public Internet: Fiona and Tom are workflow roles in this single-workspace demo, not authenticated accounts.
 
+To try the full attachment before replies, unpack the ZIP and set `PACK_ROOT` to the folder containing `clients/`, `firm/`, and `this-week/`:
+
+```sh
+export PACK_ROOT=/absolute/path/to/unpacked/pack
+export CHASE_OUT="$HOME/chase-full-pack-out"
+python -m chase run --client larkhall --baseline
+streamlit run board/app.py
+```
+
+Choose **Process this-week replies** to load the replies. Bank CSV and reply text imports support UTF-8, Windows-1252 and UTF-16 with a BOM.
+
 ### Optional test delivery
 
-Copy `.env.example` to `.env`, set values for a phone or inbox **you control**, and export them before launching Streamlit (`set -a; source .env; set +a`). Use `CHASE_SENDER=email` for SMTP-over-TLS or `CHASE_SENDER=whatsapp` for a joined Twilio WhatsApp sandbox. Recipients come only from `TEST_RECIPIENT`, never the pack, and `.test` recipients are refused. The supplied demo uses local delivery; external delivery has not been verified.
+Copy `.env.example` to `.env`, set values for a phone or inbox **you control**, and export them before launching Streamlit (`set -a; source .env; set +a`). Use `CHASE_SENDER=email` for SMTP-over-TLS or `CHASE_SENDER=whatsapp` for a joined Twilio WhatsApp sandbox. The board shows `TEST_RECIPIENT`; it must match an entry in the comma-separated `TEST_RECIPIENT_ALLOWLIST`. Pack addresses ending in `.test` are refused. If delivery is uncertain, check the test inbox or phone before using the explicit retry. The supplied demo uses local delivery; external delivery has not been verified.
 
 ### Boundaries
 

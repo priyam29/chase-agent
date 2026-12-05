@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .ask import draft, facts_valid
+from .ask import draft, facts_valid, reminder
 from .find import find
 from .read import apply_replies, collect, transition
 from .records import DEMO, ROOT, dump, load
@@ -100,7 +100,7 @@ def run(root, out, cache, step="run", period="26A3", include_replies=True):
         if step in {"run", "read"} and include_replies:
             config = load(ROOT/"config/larkhall.json", {})
             messages = collect(root, cache, datetime.fromisoformat(state["chase_sent_at"]), config["contact_name"],
-                               state["run_at"])
+                               state["run_at"], config["contact_email"], state.setdefault("ingestion_warnings", []))
             sent_facts = {(e["item_key"], e["message_id"]): e for e in trail if e["action"] == "facts_sent"}
             apply_replies(state, messages, root, cache, sent_facts)
         agent_logged = {(e["item_id"], e["at"], e["from_status"], e["to_status"], e["note"])
@@ -111,15 +111,69 @@ def run(root, out, cache, step="run", period="26A3", include_replies=True):
                 if change["by"] == "agent" and signature not in agent_logged:
                     audit_item(out, item, change)
         replay(state, trail)
-        sent = {m["id"]: m for m in previous if m["status"] == "sent"}
-        outbox = [*sent.values(), *(m for m in draft(state, bool(messages))
-                                    if m["id"] not in sent and step != "find")]
+        outbox = refresh_drafts(state, previous, bool(messages), propose=step != "find")
         for name, schema, content in (("transactions", "transaction", txs), ("documents", "document", docs),
                                       ("messages", "message", messages)):
             fields = load(ROOT/f"data/demo/schema/{schema}.schema.json", {})["properties"]
             dump(out/f"{name}.json", [{k: v for k, v in record.items() if k in fields} for record in content])
         write_outputs(out, state, outbox)
         return state, outbox
+
+
+def refresh_drafts(state, outbox, follow_up, propose=True):
+    history = {m["id"]: m for m in outbox if m["status"] != "draft"}
+    pending = draft(state, follow_up) if propose else []
+    if any(m["status"] == "delivery_uncertain" for m in history.values()):
+        pending = []
+    elif propose and not any(m["kind"] == "facts_reply" for m in pending):
+        queued = next((m for m in outbox if m["status"] == "draft" and m["kind"] == "reminder"), None)
+        if queued:
+            items = [i for i in state["items"] if message_covers(i, queued) and i["status"] == "open"]
+            if items:
+                pending = [reminder(state, items, queued["drafted_at"])]
+    return [*history.values(), *(m for m in pending if m["id"] not in history)]
+
+
+def nudge(out, item_ids, *, reviewer):
+    with lock(out):
+        state = load(out/"open_items.json", {})
+        outbox = load(out/"outbox.json", [])
+        waiting = {i["id"]: i for i in state["items"] if i["status"] == "open" and i.get("queue") != "additional"}
+        if not item_ids or not set(item_ids) <= waiting.keys():
+            raise ValueError("Choose a current item waiting on Maya.")
+        if any(m["status"] == "delivery_uncertain" for m in outbox):
+            raise ValueError("Check the uncertain delivery before drafting a reminder.")
+        pending = next((m for m in outbox if m["status"] == "draft"), None)
+        if pending and pending["kind"] == "facts_reply":
+            raise ValueError("Send the pending statement details before drafting a reminder.")
+        previous = set(pending["item_ids"]) & waiting.keys() if pending else set()
+        combined = previous | set(item_ids)
+        if pending and pending["kind"] == "reminder" and combined == previous:
+            return pending
+        at = now()
+        msg = reminder(state, [i for ident, i in waiting.items() if ident in combined], at)
+        outbox = [m for m in outbox if m["status"] != "draft"] + [msg]
+        for ident in sorted(set(item_ids)):
+            append(out, {"at": at, "who": reviewer, "action": "nudge", "item_id": ident, "item_key": item_key(waiting[ident]),
+                         "from_status": "open", "to_status": "open", "message_id": msg["id"],
+                         "note": "Queued a reminder for approval."})
+        write_outputs(out, state, outbox)
+        return msg
+
+
+def message_covers(item, msg):
+    if "transaction_ids" in msg and item["transaction_id"]:
+        return item["transaction_id"] in msg["transaction_ids"]
+    return item["id"] in msg["item_ids"]
+
+
+def chase_status(item, outbox):
+    messages = [m for m in outbox if message_covers(item, m)]
+    sent = sorted((m for m in messages if m["status"] == "sent" and m["kind"] != "facts_reply"),
+                  key=lambda m: m["sent_at"])
+    latest = max(messages, key=lambda m: m.get("sent_at") or m.get("attempted_at") or m["drafted_at"], default=None)
+    reply = max(item["answers"], key=lambda a: a["at"], default=None)
+    return (sent[0] if sent else None, sent[-1] if sent else None, latest, reply)
 
 
 def decide(out, ident, action):
@@ -145,38 +199,60 @@ def decide(out, ident, action):
         append(out, {"at": at, "who": item["history"][-1]["by"], "item_id": ident, "item_key": item_key(item),
                      "action": action, "from_status": status, "to_status": to, "note": note, "next_action": next_action})
         if action == "ask_again":
-            outbox = [m for m in outbox if m["status"] == "sent"] + draft(state, True)
+            outbox = refresh_drafts(state, outbox, True)
         write_outputs(out, state, outbox)
 
 
-def approve_send(out, ident, text):
+def approve_send(out, ident, text, *, approver=None, retry=False):
+    if not isinstance(approver, str) or not approver.strip():
+        raise ValueError("An explicit human approver is required.")
+    approver = approver.strip()
     with lock(out):
         state = load(out/"open_items.json", {})
         outbox = load(out/"outbox.json", [])
-        msg = next((m for m in outbox if m["id"] == ident and m["status"] == "draft"), None)
+        eligible = "delivery_uncertain" if retry else "draft"
+        msg = next((m for m in outbox if m["id"] == ident and m["status"] == eligible), None)
         text = text.strip()
         if not msg or not text:
             raise ValueError("Select a current non-empty draft.")
         items = [i for i in state["items"] if i["id"] in msg["item_ids"]]
-        if msg["kind"] == "facts_reply" and (len(items) != 1 or not facts_valid(items[0], text)):
+        if any(not message_covers(i, msg) for i in items):
+            raise ValueError("The statement items changed. Process the inbox for a new draft.")
+        if msg["kind"] == "facts_reply" and (not items or len(items) != len(msg["item_ids"]) or not facts_valid(items, text)):
             raise ValueError("Facts replies must use the precise source-backed text.")
-        if msg["kind"] == "facts_reply" and items[0]["status"] != "waiting_on_us":
+        if msg["kind"] == "facts_reply" and any(i["status"] != "waiting_on_us" for i in items):
             raise ValueError("This question is no longer awaiting a reply.")
+        if msg["kind"] != "facts_reply" and (len(items) != len(msg["item_ids"]) or any(i["status"] != "open" for i in items)):
+            raise ValueError("This chase no longer matches the open items.")
+        sender = selected_sender(out)
+        destination = sender.destination
+        if retry and msg["attempt_destination"] != destination:
+            raise ValueError("Retry requires the original delivery destination.")
         stamp = now()
-        approved = {**msg, "text": text, "status": "approved", "approved_by": "Tom", "sent_at": stamp}
-        via = selected_sender(out).send(approved)
-        msg.update(approved, status="sent", delivered_via=via)
+        original = msg.get("original_text", msg["text"])
+        msg.update(text=text, status="delivery_uncertain", approved_by=approver,
+                   original_text=original, edited_by=approver if text != original else None,
+                   attempted_at=stamp, attempt_destination=destination)
+        dump(out/"outbox.json", outbox)
+        try:
+            via = sender.send({**msg, "sent_at": stamp})
+        except Exception as exc:
+            raise ValueError("Delivery could not be confirmed. Check the destination before explicitly retrying.") from exc
+        msg.update(status="sent", sent_at=stamp, delivered_via=via)
         for item in items:
             previous = item["status"]
             question = next((a["message_id"] for a in reversed(item["answers"]) if a["type"] == "question"), None)
             facts = msg["kind"] == "facts_reply"
-            note = f"Tom approved delivery to {via}."
+            note = f"{approver} approved delivery to {via}."
             if facts and previous == "waiting_on_us":
-                transition(item, "open", note, stamp, "Tom")
+                transition(item, "open", note, stamp, approver)
                 item["next_action"] = "Waiting for Maya’s receipt or explanation."
-            append(out, {"at": stamp, "who": "Tom", "item_id": item["id"], "item_key": item_key(item),
+            append(out, {"at": stamp, "who": approver, "item_id": item["id"], "item_key": item_key(item),
                          "action": "facts_sent" if facts else "send", "from_status": previous,
                          "to_status": item["status"], "note": note, "next_action": item["next_action"],
+                         "edited_by": msg["edited_by"],
                          "message_id": question if facts else msg["id"]})
+        if msg["kind"] == "facts_reply":
+            outbox = refresh_drafts(state, outbox, True)
         write_outputs(out, state, outbox)
         return via

@@ -1,4 +1,5 @@
 import sys
+import mimetypes
 from contextlib import nullcontext
 from datetime import date, datetime
 from html import escape
@@ -9,8 +10,10 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from chase.ask import draft
 from chase.find import day, find, money
-from chase.records import extract, key, load, safe_path
-from chase.workflow import approve_send, decide, events, run, settings, summarize
+from chase.read import CHAT, decode_text
+from chase.records import InputError, bank_text, extract, key, load, safe_path
+from chase.send import selected_sender
+from chase.workflow import approve_send, chase_status, decide, events, nudge, run, settings, summarize
 
 st.set_page_config(page_title="Chase Desk · Keane & Keith", page_icon="☕", layout="wide")
 ROOT, OUT, CACHE = settings()
@@ -60,8 +63,13 @@ def inbound_upload(files):
         if extension not in allowed:
             continue
         folder = inbound / "whatsapp" / ".board-uploads"
-        if extension == ".txt" and not upload.getvalue().lstrip(b"\xef\xbb\xbf").startswith(b"["):
-            folder = inbound / "transcripts" / ".board-uploads"
+        if extension == ".txt":
+            try:
+                lines = decode_text(upload.getvalue()).splitlines()
+            except UnicodeError:
+                lines = []
+            if lines and not any(CHAT.fullmatch(line.replace("\u200e", "").replace("\u202f", " ")) for line in lines):
+                folder = inbound / "transcripts" / ".board-uploads"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / name
         if path.exists() and path.read_bytes() != upload.getvalue():
@@ -106,7 +114,11 @@ with st.sidebar:
     st.caption("No automatic sending. A reviewer must approve every message.")
 
 if preview:
-    state, _, _ = find(ROOT, CACHE)
+    try:
+        state, _, _ = find(ROOT, CACHE)
+    except InputError as exc:
+        st.error(str(exc))
+        st.stop()
     outbox = draft(state, False)
 else:
     if not (OUT/"open_items.json").exists():
@@ -114,6 +126,21 @@ else:
         st.stop()
     state = load(OUT/"open_items.json", {})
     outbox = load(OUT/"outbox.json", [])
+
+
+@st.fragment(run_every=2)
+def refresh_after_pipeline():
+    path = OUT/"outbox.json"
+    stamp = path.stat().st_mtime_ns if path.is_file() else None
+    key = f"outbox-mtime:{OUT}"
+    if key in st.session_state and st.session_state[key] != stamp:
+        st.session_state[key] = stamp
+        st.rerun()
+    st.session_state[key] = stamp
+
+
+if not preview:
+    refresh_after_pipeline()
 p = state["period"]
 run_date = datetime.fromisoformat(state["run_at"])
 remaining = (date.fromisoformat(p["due"]) - run_date.date()).days
@@ -129,6 +156,10 @@ if notice := st.session_state.pop("notice", None):
     st.toast(notice)
 if preview:
     st.info("Before replies · Read-only preview. Existing decisions, advice handoffs and sent messages are unchanged.")
+for warning in state.get("ingestion_warnings", []):
+    st.warning(warning)
+for warning in state.get("coverage_warnings", []):
+    st.warning(f"Incomplete coverage: {warning}")
 
 for col, count, label, detail, tone in zip(st.columns(4), summarize(state, outbox),
     ("Needs you", "Cleared overnight", "Waiting on Maya", "Messages to approve"),
@@ -148,9 +179,10 @@ def source_detail(loc, prefix):
     loc_details = " · ".join(f"{k} {loc[k]}" for k in ("row", "page", "line") if loc.get(k))
     st.caption(f"{name}" + (f" · {loc_details}" if loc_details else ""))
     if path := safe_path(ROOT, name):
-        st.download_button("Open source file", path.read_bytes(), path.name, key=f"{prefix}-source")
+        st.download_button("Download source file", path.read_bytes(), path.name,
+                           mime=mimetypes.guess_type(path.name)[0], key=f"{prefix}-source", on_click="ignore")
         if path.suffix.lower() == ".csv" and loc.get("row"):
-            raw = path.read_text(encoding="cp1252").splitlines()
+            raw = bank_text(path).splitlines()
             if loc["row"] <= len(raw):
                 st.code(raw[loc["row"]-1], language=None, wrap_lines=True)
         if path.suffix.lower() == ".pdf" and loc.get("line"):
@@ -159,6 +191,23 @@ def source_detail(loc, prefix):
                 lines = blocks[loc.get("page", 1)-1].splitlines()
                 if len(lines) >= loc["line"]:
                     st.code(lines[loc["line"]-1].strip(), language=None, wrap_lines=True)
+        if st.toggle("View source file", key=f"{prefix}-view"):
+            suffix = path.suffix.lower()
+            if suffix in {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}:
+                st.image(path.read_bytes(), caption=path.name)
+            elif suffix == ".pdf":
+                pages = extract(path, CACHE).rstrip("\f").split("\f")
+                page = min(loc.get("page", 1), len(pages))
+                st.caption(f"Page {page} · extracted statement text")
+                st.code(pages[page - 1], language=None, wrap_lines=True)
+            elif suffix == ".csv":
+                st.code(bank_text(path), language=None)
+            elif suffix in {".txt", ".eml", ".json", ".xml"}:
+                st.code(decode_text(path.read_bytes()), language=None, wrap_lines=True)
+            else:
+                st.caption("Download this source to open it in its original format.")
+    else:
+        st.warning("Source file is no longer available in the configured pack.")
 
 
 def evidence_detail(item):
@@ -232,13 +281,20 @@ if preview:
     heading("Initial chase preview", "This example draft cannot be edited or sent.")
 else:
     heading("Messages to approve", "TOM  /  Read the draft and approve it before anything leaves the firm.")
-drafts = [m for m in outbox if m["status"] == "draft"]
+drafts = [m for m in outbox if m["status"] in {"draft", "delivery_uncertain"}]
+try:
+    destination = selected_sender(OUT).destination
+    destination_error = None
+except ValueError as exc:
+    destination, destination_error = None, str(exc)
 for m in drafts:
     with st.container(border=True):
-        kind = {"facts_reply": "Facts-only reply", "chase": "Initial chase", "follow_up": "Follow-up"}[m["kind"]]
-        st.markdown(f'<span class="kk-label">WhatsApp &nbsp; / &nbsp; {kind} &nbsp; / &nbsp; Draft</span>',
+        kind = {"facts_reply": "Facts-only reply", "chase": "Initial chase", "follow_up": "Follow-up",
+                "reminder": "Reminder"}[m["kind"]]
+        label = "Delivery uncertain" if m["status"] == "delivery_uncertain" else "Draft"
+        st.markdown(f'<span class="kk-label">WhatsApp &nbsp; / &nbsp; {kind} &nbsp; / &nbsp; {label}</span>',
                     unsafe_allow_html=True)
-        st.markdown(f"**To: {m['to']}**")
+        st.write(f"Client: {m['to']} · Delivery: {destination or 'Not configured'}")
         st.markdown(f'<div class="kk-msg">{escape(m["text"])}</div>', unsafe_allow_html=True)
         with st.expander("Statement sources for this draft"):
             for i in state["items"]:
@@ -248,10 +304,13 @@ for m in drafts:
         text = m["text"]
         if preview:
             continue
-        if m["kind"] != "facts_reply":
-            with st.expander("Edit draft"):
-                text = st.text_area("Message", text, height=185, key=f"{m['id']}-edit")
+        retry = m["status"] == "delivery_uncertain"
+        if retry:
+            st.warning(f"Delivery to {m['attempt_destination']} was not confirmed. Check the recipient before retrying.")
         else:
+            text = st.text_area("Edit message to Maya", text, height=185, key=f"{m['id']}-edit")
+        if m["kind"] == "facts_reply":
+            st.caption("Edit the greeting or sign-off if needed; keep the statement details unchanged.")
             question = next((a for i in state["items"] if i["id"] in m["item_ids"]
                              for a in reversed(i["answers"]) if a["type"] == "question"), None)
             if question:
@@ -259,21 +318,31 @@ for m in drafts:
                 interval = max(run_date - asked_at, run_date - run_date)
                 st.caption(f"Maya asked on {asked_at:%d %b at %H:%M} · waiting {interval.days}d "
                            f"{interval.seconds // 3600}h at the demo run.")
-        if st.button("Approve and send", key=f"{m['id']}-send", type="primary"):
+        if destination_error:
+            st.error(destination_error)
+        confirmed = st.checkbox("I checked that the previous attempt did not arrive", key=f"{m['id']}-verify") if retry else True
+        if st.button("Retry uncertain delivery" if retry else "Approve and send", key=f"{m['id']}-send",
+                     type="primary", disabled=not confirmed or not destination):
             try:
-                via = approve_send(OUT, m["id"], text)
+                via = approve_send(OUT, m["id"], text, approver="Tom", retry=retry)
                 st.session_state.notice = f"Approved and sent to {via}."
                 st.rerun()
-            except Exception as exc:
-                if isinstance(exc, ValueError):
-                    st.error(str(exc))
+            except ValueError as exc:
+                if "Delivery could not be confirmed" in str(exc):
+                    st.session_state.notice = str(exc)
+                    st.rerun()
                 else:
-                    st.error("Delivery failed. Check the sender configuration; no successful send was recorded.")
+                    st.error(str(exc))
 if not drafts:
     st.caption("No drafts waiting for approval.")
 
 heading("Needs your decision", "FIONA  /  These items need judgement, not another automated match.")
 needs = [i for i in state["items"] if i["status"] in {"review", "fiona"}]
+if flagged := state.get("flagged_replies"):
+    with st.expander(f"Unverified senders · {len(flagged)} flagged for Fiona"):
+        for idx, reply in enumerate(flagged):
+            st.write(reply["sender"], reply["text"])
+            source_detail(reply["source"], f"flagged-{idx}")
 for col, item in zip(st.columns(2) if len(needs) <= 2 else [nullcontext()] * len(needs), needs):
     with col:
         with st.container(border=True):
@@ -304,8 +373,52 @@ if state["statement_gap"]:
     through = day(state["card_through"]) if state["card_through"] else "not available"
     st.info(f"Statement gap: credit card coverage through {through}. The statement to 20 Dec is not yet available; "
             "no items were inferred for the unobserved dates.")
+waiting = [i for i in state["items"] if i["status"] == "open" and i.get("queue") != "additional"]
+
+
+def nudge_button(label, item_ids, widget_key):
+    if not preview and st.button(label, key=widget_key):
+        try:
+            nudge(OUT, item_ids, reviewer="Tom")
+            st.session_state.notice = "Reminder ready in Messages to approve. Nothing was sent."
+            st.rerun()
+        except ValueError as exc:
+            st.error(str(exc))
+
+
+if waiting:
+    nudge_button("Nudge all waiting", [i["id"] for i in waiting], "nudge-all")
+for item in waiting:
+    st.write(item_title(item))
+    first, last, latest, reply = chase_status(item, outbox)
+    if first:
+        first_at = datetime.fromisoformat(first["sent_at"])
+        elapsed = max(0, (datetime.now(first_at.tzinfo) - first_at).days)
+        last_at = datetime.fromisoformat(last["sent_at"])
+        st.caption(f"First asked {first_at:%d %b %Y} · {first['id']} · Last chased {last_at:%d %b %Y, %H:%M} · {elapsed} days waiting")
+    else:
+        st.caption("No chase sent from this board yet.")
+    if latest:
+        delivery = {"sent": "Approved and sent", "draft": "Drafted · not sent",
+                    "delivery_uncertain": "Delivery uncertain", "failed": "Failed"}[latest["status"]]
+        st.caption(f"{delivery} · {latest['id']}")
+    outgoing = [m for m in (latest, last) if m and m["status"] in {"sent", "delivery_uncertain", "failed"}]
+    if outgoing:
+        with st.expander("View outgoing message"):
+            for m in {m["id"]: m for m in outgoing}.values():
+                st.caption(f"{m.get('sent_at') or m.get('attempted_at')} · {m['id']}")
+                st.text(m["text"])
+    if reply:
+        st.caption(f"Last reply from Maya · {datetime.fromisoformat(reply['at']):%d %b %Y, %H:%M} · {reply['type']}")
+        st.text(reply["quote"])
+    else:
+        st.caption("No reply linked to this payment.")
+    nudge_button("Nudge Maya", [item["id"]], f"nudge-{item['id']}")
+    item_detail(item)
+
 for item in state["items"]:
-    if item["status"] in {"open", "waiting_on_us"} and item.get("queue") != "additional":
+    if item["status"] == "waiting_on_us" and item.get("queue") != "additional":
+        st.caption("Waiting on Tom to answer Maya")
         item_detail(item)
 
 heading("Cleared overnight", "Receipts matched by amount, date and merchant or card. VAT flags remain for Tom.")

@@ -127,13 +127,18 @@ def test_new_files_facts_and_human_actions(tmp_path, cache, monkeypatch):
     assert facts["text"] == facts_text(london)
     assert not facts_valid(london, facts["text"].replace("£84.00", "£85.00"))
     with pytest.raises(ValueError, match="source-backed"):
-        approve_send(out, facts["id"], facts["text"].replace("3 Oct", "4 Oct"))
+        approve_send(out, facts["id"], facts["text"].replace("3 Oct", "4 Oct"), approver="Tom")
     assert not (out/"local-delivery.jsonl").exists()
-    assert approve_send(out, facts["id"], facts["text"]) == "Local test outbox"
+    edited = facts["text"].replace("Hi Maya,", "Hello Maya,")
+    assert approve_send(out, facts["id"], edited, approver="Tom") == "Local test outbox"
     delivery = json.loads((out/"local-delivery.jsonl").read_text())
     assert delivery["approved_by"] == "Tom"
+    assert delivery["text"] == edited
+    sent = json.loads((out/"outbox.json").read_text())
+    assert sent[0]["edited_by"] == "Tom"
+    assert any(m["kind"] == "follow_up" and "LONDON DIRECT ONLINE" in m["text"] for m in sent)
     with pytest.raises(ValueError):
-        approve_send(out, facts["id"], facts["text"])
+        approve_send(out, facts["id"], facts["text"], approver="Tom")
     decide(out, state["items"][0]["id"], "ask_again")
     decide(out, state["items"][-1]["id"], "move_to_advice")
     state, _ = run(pack, out, cache)

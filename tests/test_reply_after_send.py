@@ -13,7 +13,7 @@ def test_explanation_after_sent_facts_goes_to_review(tmp_path, monkeypatch):
     shutil.copy(ROOT/"fixtures/larkhall/wa_question.txt", chat)
     _, outbox = run(pack, out, cache)
     facts = next(d for d in outbox if d["kind"] == "facts_reply")
-    approve_send(out, facts["id"], facts["text"])
+    approve_send(out, facts["id"], facts["text"], approver="Tom")
     (chat/"explanation.txt").write_text(
         "[07/12/2026, 09:22:00] Maya Fernandes: The £84 was postage for wholesale samples.\n", encoding="utf-8")
 

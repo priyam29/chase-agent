@@ -3,56 +3,77 @@ from .records import key
 
 
 def facts_text(item):
+    return "Hi Maya,\n" + facts_line(item) + "\nFiona"
+
+
+def facts_line(item):
     account = ("business debit card" if item["card"] == "1234" else "business credit card")
     account = f"{account} ending {item['card']}" if item["card"] else "business current account"
-    return (f"Hi Maya, the statement shows {money(item['amount'])} on {day(item['date'])} "
-            f"from the {account}. The merchant description is ‘{item['payee']}’. "
-            "Try searching your email for the amount or that merchant name. "
-            "A photo or a one-line reply is perfect. Thanks! Fiona")
+    return f"{money(item['amount'])} on {day(item['date'])} — {item['payee']} ({account})."
 
 
 def facts_valid(item, text):
-    # Whitelisting the grounded template avoids introducing even non-numerical guesses.
-    return text.strip() == facts_text(item)
+    items = item if isinstance(item, list) else [item]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines and lines[0] in {"Hi Maya,", "Hello Maya,", "Hi Maya, here are the statement details:"}:
+        lines.pop(0)
+    if lines and lines[-1] in {"Fiona", "Thanks, Fiona", "Thanks! Fiona"}:
+        lines.pop()
+    numbered = [line.removeprefix(f"{n}. ") for n, line in enumerate(lines, 1)]
+    return sorted(numbered) == sorted(facts_line(i) for i in items)
+
+
+def combined_facts(items):
+    if len(items) == 1:
+        return facts_text(items[0])
+    lines = "\n".join(f"{n}. {facts_line(i)}" for n, i in enumerate(items, 1))
+    return f"Hi Maya, here are the statement details:\n{lines}\nFiona"
 
 
 def message(state, kind, items, text, context=""):
     ids = [i["id"] for i in items]
     ident = "out-" + key(f"{kind}\n{text}\n{ids}\n{context}")
     return {"id": ident, "to": state["contact"], "channel": "whatsapp", "status": "draft", "kind": kind,
-            "item_ids": ids, "text": text, "drafted_at": state["run_at"], "approved_by": None,
+            "item_ids": ids, "transaction_ids": [i["transaction_id"] for i in items],
+            "text": text, "drafted_at": state["run_at"], "approved_by": None,
             "sent_at": None}
+
+
+def reminder(state, items, at):
+    lines = "\n".join(f"{n}. {i['question']}" for n, i in enumerate(items, 1))
+    text = f"Hi Maya, could you check {'these payments' if len(items) > 1 else 'this payment'}?\n{lines}\nThanks, Fiona"
+    return {**message(state, "reminder", items, text, at), "drafted_at": at}
 
 
 def draft(state, follow_up):
     chase_items = [i for i in state["items"] if i.get("queue") != "additional" and i["kind"] != "not_chase_item"]
     waiting = [i for i in chase_items if i["status"] == "open"]
-    facts = []
-    for item in state["items"]:
-        if item["status"] == "waiting_on_us":
-            text = facts_text(item)
-            if facts_valid(item, text):
-                trigger = next((a["message_id"] for a in reversed(item["answers"]) if a["type"] == "question"), "")
-                facts.append(message(state, "facts_reply", [item], text, trigger))
+    facts = [i for i in state["items"] if i["status"] == "waiting_on_us"]
+    if facts:
+        triggers = [next((a["message_id"] for a in reversed(i["answers"]) if a["type"] == "question"), "")
+                    for i in facts]
+        return [message(state, "facts_reply", facts, combined_facts(facts), "|".join(triggers))]
     if not waiting:
-        return facts
+        return []
     intake = waiting[:7]
-    intro = (f"Hi Maya, thanks for getting back to us. Just {len(waiting)} still to check:"
+    intro = (f"Hi Maya, just {len(waiting)} left to check:"
              if follow_up else "Hi Maya, could you help us check these payments?")
     if follow_up:
         proof = [a for i in chase_items for a in i["answers"]]
         progress = sum(i["status"] in {"cleared", "review", "closed"} for i in chase_items)
         if progress and any(a["channel"] == "voice_note" for a in proof) and any(a.get("attachment", "").lower().endswith((".jpg", ".jpeg", ".png")) for a in proof):
-            intro = (f"Hi Maya, thanks for the photos and the voice note. We've taken {progress} of {len(chase_items)} "
-                     f"off this chase. Just {len(waiting)} still to check:")
+            intro = (f"Hi Maya, thanks for the photos and the voice note. "
+                     f"That's {progress} of {len(chase_items)} sorted. Just {len(waiting)} left:")
     questions = []
     for n, item in enumerate(intake, 1):
         if follow_up and any(a["type"] in {"promise", "unknown"} for a in item["answers"]):
-            question = f"{subject(item)}. Any luck finding it in your emails?"
+            question = f"{subject(item)}. Any luck in your emails?"
         elif follow_up and item["kind"] == "missing_receipt" and "PRINT" in item["payee"].split():
-            question = f"{subject(item)}. Could you send a receipt or invoice?"
+            question = f"{subject(item)}. Receipt or invoice?"
+        elif follow_up and item["kind"] == "missing_receipt":
+            question = f"{subject(item)}. Receipt photo?"
         else:
             question = item["question"]
         questions.append(f"{n}. {question}")
     text = f"{intro}\n\n" + "\n".join(questions) + "\n\nA photo or a one-line reply is perfect. Thanks! Fiona"
-    return facts + [message(state, "follow_up" if follow_up else "chase", intake, text)]
+    return [message(state, "follow_up" if follow_up else "chase", intake, text)]
