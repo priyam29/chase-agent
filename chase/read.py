@@ -222,55 +222,66 @@ def mentions(items, text):
     return direct
 
 
-def split_confirmation(items, clause):
-    if is_question(clause):
-        for join in reversed(list(re.finditer(r",?\s+(?:and|but)\s+", clause, re.I))):
-            left, right = clause[:join.start()], clause[join.end():]
-            if not is_question(left) and is_question(right):
-                first, second = mentions(items, left), mentions(items, right)
-                if len(first) == len(second) == 1 and first[0]["id"] != second[0]["id"]:
-                    return [left, right]
-    return [clause]
+QUESTION_START = r"(?:what|which|when|where|who|how|can you)\b"
+CONFIRMATION_END = r"\b(?:right|correct|(?:isn|wasn)['’]t it)"
+
+
+def split_confirmation(items, clause, shared_mark=False):
+    parts = []
+    for join in reversed(list(re.finditer(r",?\s+(?:and|but)\s+", clause, re.I))):
+        left, right = clause[:join.start()], clause[join.end():]
+        question = is_question(right, shared_mark)
+        if not re.match(QUESTION_START, right, re.I):
+            if not question:
+                continue
+            first, second = mentions(items, left), mentions(items, right)
+            if len(first) != 1 or len(second) != 1 or first[0]["id"] == second[0]["id"]:
+                continue
+        parts.append((right, question))
+        clause, shared_mark = left, question
+    parts.append((clause, is_question(clause, shared_mark)))
+    return reversed(parts)
 
 
 def item_claims(items, text, mentioned):
-    clauses = re.split(r"(?<=[.!?])\s+|;\s*|,?\s+(?:and|but)\s+(?=(?:what|which|when|where|who|how|can you)\b)",
-                       text, flags=re.I)
-    if len(mentioned) > 1:
-        clauses = [part for clause in clauses for part in split_confirmation(items, clause)]
+    clauses = [part for clause in re.split(r"(?<=[.!?])\s+|;\s*", text)
+               for part in split_confirmation(items, clause)]
     claims, previous, corrected = {}, [], False
-    for part in clauses:
+    for part, question in clauses:
         clause = part.strip()
         if not clause:
             continue
         targets = mentions(items, clause)
         correction = CORRECTION.match(clause)
         follow_on = re.match(r"^(?:it|that) was for\b", clause, re.I)
-        if (correction or is_question(clause) or follow_on) and not targets and len(previous) == 1:
+        if (correction or question or follow_on) and not targets and len(previous) == 1:
             targets = previous
         for item in targets:
             _, parts = claims.setdefault(item["id"], (item, []))
             if correction and parts:
                 parts.clear()
                 corrected = True
-            parts.append(clause)
+            parts.append((clause, question))
         previous = targets
-    if len(claims) > 1 or corrected or any(any(map(is_question, parts)) and not all(map(is_question, parts))
+    if len(claims) > 1 or corrected or any(len({question for _, question in parts}) > 1
                                           for _, parts in claims.values()):
         statements = []
         for item, parts in claims.values():
-            questions = [part for part in parts if is_question(part)]
-            explanations = [part for part in parts if not is_question(part)]
+            questions = [part for part, question in parts if question]
+            explanations = [part for part, question in parts if not question]
             if explanations:
-                statements.append((item, " ".join(explanations)))
-            statements.extend((item, question) for question in questions)
+                statements.append((item, " ".join(explanations), False))
+            statements.extend((item, question, True) for question in questions)
         return statements
-    return [(item, text) for item in mentioned]
+    return [(item, text, is_question(text)) for item in mentioned]
 
 
-def is_question(text):
-    return bool(re.search(r"\b(what|which|when|where|who|how|can you)\b.*\?|"
-                          r"\b(?:right|correct|(?:isn|wasn)['’]t it)\s*\?\s*$", text, re.I))
+def is_question(text, shared_mark=False):
+    if shared_mark and re.search(
+            rf"^\s*(?:{QUESTION_START}|(?:is|are|was|were|did|does|do|can|could|would|will|should)\b)"
+            rf"|,\s*{CONFIRMATION_END}\s*$", text, re.I):
+        return True
+    return bool(re.search(rf"\b{QUESTION_START}.*\?|{CONFIRMATION_END}\s*\?\s*$", text, re.I))
 
 
 def advice_item(msg, quote, run_at, type_="advice"):
@@ -383,7 +394,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
             if text and (msg["channel"] == "email" or re.search(r"\b(refund|tax|deadline|invoice|vat)\b", low)):
                 extras.append(advice_item(msg, text, run_at, "unrelated"))
             continue
-        for item, text in claims:
+        for item, text, question in claims:
             low = text.casefold()
             status = item["status"]
             if status == "cleared":
@@ -391,7 +402,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
             if re.search(r"\b(no idea|not sure|don.t know|scratch that|i take that back|will (?:dig|look|check)|i.ll (?:dig|look|check))\b", low) and not msg["transcript"]:
                 kind = "promise" if re.search(r"\b(will|i.ll)\b", low) else "unknown"
                 item["next_action"] = "Maya is checking her emails. Follow up." if "email" in low else "Follow up for proof."
-            elif is_question(text) and not msg["transcript"]:
+            elif question and not msg["transcript"]:
                 kind = "question"
                 if status == "open":
                     item["next_action"] = "Tom to approve a facts-only reply."

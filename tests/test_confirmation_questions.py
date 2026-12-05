@@ -1,3 +1,5 @@
+import pytest
+
 from chase.ask import draft
 from chase.find import item_from
 from chase.read import apply_replies
@@ -20,7 +22,18 @@ def test_confirmation_after_statement_question_is_not_an_explanation(tmp_path):
         ("question", f"{question} {confirmation}")]
 
 
-def test_joined_confirmation_only_queues_facts_for_its_payment(tmp_path):
+@pytest.mark.parametrize(("first_clause", "second_clause", "first_status", "first_answer", "facts_items"), [
+    ("The £144 was for our banner and stand", "the £84 was for courier fees, right?",
+     "review", "answer", ["london"]),
+    ("What date was the £144 payment", "the £84 was for courier fees, right?",
+     "waiting_on_us", "question", ["banner", "london"]),
+    ("What date was the £144 payment", "what date was the £84 payment?",
+     "waiting_on_us", "question", ["banner", "london"]),
+    ("Was the £144 on our credit card", "the £84 was for courier fees, right?",
+     "waiting_on_us", "question", ["banner", "london"]),
+])
+def test_joined_clauses_keep_their_payment_and_question_status(
+        tmp_path, first_clause, second_clause, first_status, first_answer, facts_items):
     stamp = "2026-12-07T02:14:00+00:00"
     items = [
         item_from({"counterparty": payee, "type": "card_payment", "amount": amount,
@@ -29,18 +42,16 @@ def test_joined_confirmation_only_queues_facts_for_its_payment(tmp_path):
         for payee, amount, ident in [
             ("WANDSWORTH BANNER PRINT", -144, "banner"), ("LONDON DIRECT ONLINE", -84, "london")]
     ]
-    explanation = "The £144 was for our banner and stand"
-    confirmation = "the £84 was for courier fees, right?"
     msg = {"id": "reply", "timestamp": "2026-12-02T07:42:10+00:00", "sender": "Maya Fernandes",
            "channel": "whatsapp", "source": {"file": "chat.txt", "line": 1}, "transcript": None,
            "transcript_file": None, "subject": None, "attachments": [], "asset_files": [],
-           "body": f"{explanation} and {confirmation}"}
+           "body": f"{first_clause} and {second_clause}"}
     state = {"items": items, "contact": "Maya", "run_at": stamp}
     apply_replies(state, [msg], tmp_path, tmp_path / "cache")
     banner, london = items
-    assert banner["status"] == "review"
-    assert [(a["type"], a["quote"]) for a in banner["answers"]] == [("answer", explanation)]
+    assert banner["status"] == first_status
+    assert [(a["type"], a["quote"]) for a in banner["answers"]] == [(first_answer, first_clause)]
     assert london["status"] == "waiting_on_us"
-    assert [(a["type"], a["quote"]) for a in london["answers"]] == [("question", confirmation)]
+    assert [(a["type"], a["quote"]) for a in london["answers"]] == [("question", second_clause)]
     facts, = draft(state, True)
-    assert facts["kind"] == "facts_reply" and facts["item_ids"] == ["london"]
+    assert facts["kind"] == "facts_reply" and facts["item_ids"] == facts_items
