@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .ask import draft, facts_valid, reminder
 from .find import find
-from .read import apply_replies, collect, transition
+from .read import apply_replies, collect, same_explanation, transition
 from .records import DEMO, ROOT, dump, key, load
 from .send import selected_sender
 
@@ -84,6 +84,10 @@ def replay(state, trail):
             continue
         if event["from_status"] != item["status"]:
             # Don't let an old approval suppress genuinely new evidence.
+            continue
+        reviewed = event.get("reviewed_explanations")
+        if reviewed is not None and any(not any(same_explanation(old, a["quote"]) for old in reviewed)
+                                        for a in item["answers"] if a["type"] == "answer"):
             continue
         transition(item, event["to_status"], event["note"], event["at"], event["who"])
         if event["action"] == "move_to_advice":
@@ -199,8 +203,11 @@ def decide(out, ident, action):
         at = now()
         transition(item, to, note, at, "Tom" if status == "cleared" else "Fiona")
         item["next_action"] = next_action
-        append(out, {"at": at, "who": item["history"][-1]["by"], "item_id": ident, "item_key": item_key(item),
-                     "action": action, "from_status": status, "to_status": to, "note": note, "next_action": next_action})
+        event = {"at": at, "who": item["history"][-1]["by"], "item_id": ident, "item_key": item_key(item),
+                 "action": action, "from_status": status, "to_status": to, "note": note, "next_action": next_action}
+        if action == "approve" and status in {"review", "fiona"}:
+            event["reviewed_explanations"] = [a["quote"] for a in item["answers"] if a["type"] == "answer"]
+        append(out, event)
         if action == "ask_again":
             outbox = refresh_drafts(state, outbox, True)
         write_outputs(out, state, outbox)

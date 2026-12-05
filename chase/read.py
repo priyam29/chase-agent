@@ -268,10 +268,12 @@ def advice_item(msg, quote, run_at, type_="advice"):
 def same_explanation(first, second):
     def purpose(text):
         parts = re.split(r"\bwas for\b", text.casefold(), maxsplit=1)
-        return set(re.findall(r"[a-z]+", parts[1])) - {"a", "an", "the", "our", "same", "it"} if len(parts) == 2 else set()
+        return set(re.findall(r"\b[\w-]+\b", parts[1])) - {"a", "an", "the", "our", "same", "it"} if len(parts) == 2 else set()
     earlier, later = purpose(first), purpose(second)
     return first.casefold() == second.casefold() or (
         bool(earlier and later) and {"not", "no", "never"} & earlier == {"not", "no", "never"} & later
+        and {token for token in earlier if any(c.isdigit() for c in token)}
+        == {token for token in later if any(c.isdigit() for c in token)}
         and (earlier <= later or later <= earlier))
 
 
