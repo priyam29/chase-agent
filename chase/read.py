@@ -222,9 +222,22 @@ def mentions(items, text):
     return direct
 
 
+def split_confirmation(items, clause):
+    if is_question(clause):
+        for join in reversed(list(re.finditer(r",?\s+(?:and|but)\s+", clause, re.I))):
+            left, right = clause[:join.start()], clause[join.end():]
+            if not is_question(left) and is_question(right):
+                first, second = mentions(items, left), mentions(items, right)
+                if len(first) == len(second) == 1 and first[0]["id"] != second[0]["id"]:
+                    return [left, right]
+    return [clause]
+
+
 def item_claims(items, text, mentioned):
     clauses = re.split(r"(?<=[.!?])\s+|;\s*|,?\s+(?:and|but)\s+(?=(?:what|which|when|where|who|how|can you)\b)",
                        text, flags=re.I)
+    if len(mentioned) > 1:
+        clauses = [part for clause in clauses for part in split_confirmation(items, clause)]
     claims, previous, corrected = {}, [], False
     for part in clauses:
         clause = part.strip()
