@@ -2,6 +2,7 @@ import json
 import os
 import re
 import smtplib
+import ssl
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
@@ -44,7 +45,8 @@ class EmailSender:
         mail["From"] = os.environ["SMTP_FROM"]
         mail["To"] = target
         mail.set_content(message["text"])
-        with smtplib.SMTP_SSL(os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", 465)), timeout=15) as smtp:
+        with smtplib.SMTP_SSL(os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", 465)),
+                              timeout=15, context=ssl.create_default_context()) as smtp:
             if os.environ.get("SMTP_USER"):
                 smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
             smtp.send_message(mail)
