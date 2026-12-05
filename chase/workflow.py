@@ -63,9 +63,10 @@ def write_outputs(out, state, outbox):
     dump(out/"outbox.json", outbox)
     dump(out/"advice_handoff.json", [i for i in state["items"] if i.get("advice_handoff")])
     n, c, w, m = summarize(state, outbox)
+    board_url = os.getenv("CHASE_BOARD_URL") or "http://localhost:8501"
     (out/"digest.md").write_text(
         f"# Keane & Keith · morning digest\n\nLarkhall: {n} decisions, {m} messages to approve, "
-        f"{c} cleared overnight, {w} waiting on Maya.\n\n[Open the board](http://localhost:8501)\n",
+        f"{c} cleared overnight, {w} waiting on Maya.\n\n[Open the board]({board_url})\n",
         encoding="utf-8")
     with (out/"queries_w5.csv").open("w", newline="", encoding="utf-8") as file:
         sink = csv.writer(file)

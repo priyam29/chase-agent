@@ -45,6 +45,8 @@ For a facts-only draft, upload `fixtures/larkhall/wa_question.txt`. For another 
 
 Environment variables: `PACK_ROOT` (default `data/demo`), `CHASE_OUT` (default `data/out`) and `CHASE_CACHE` (default `data/cache`). Use a fresh `CHASE_OUT` for a clean demo or for a different period. Do not expose the local board directly to the public Internet: Fiona and Tom are workflow roles in this single-workspace demo, not authenticated accounts.
 
+Set `CHASE_BOARD_URL` to the board URL recipients can open. It controls the generated digest’s **Open the board** link and defaults to `http://localhost:8501`.
+
 To try the full attachment before replies, unpack the ZIP and set `PACK_ROOT` to the folder containing `clients/`, `firm/`, and `this-week/`:
 
 ```sh

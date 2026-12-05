@@ -11,7 +11,7 @@ from chase.ask import facts_text, facts_valid
 from chase.find import find
 from chase.read import chat_rows, collect
 from chase.records import DEMO, ROOT, card_pdf, matches
-from chase.workflow import approve_send, decide, run, summarize
+from chase.workflow import approve_send, decide, run, summarize, write_outputs
 
 
 EXPECTED = [
@@ -28,6 +28,17 @@ EXPECTED = [
 @pytest.fixture(scope="session")
 def cache(tmp_path_factory):
     return tmp_path_factory.mktemp("ocr-cache")
+
+
+@pytest.mark.parametrize("board_url", [None, "https://preview.example.com/chase/"])
+def test_digest_board_link(tmp_path, monkeypatch, board_url):
+    if board_url is None:
+        monkeypatch.delenv("CHASE_BOARD_URL", raising=False)
+    else:
+        monkeypatch.setenv("CHASE_BOARD_URL", board_url)
+    write_outputs(tmp_path, {"items": []}, [])
+    expected = board_url or "http://localhost:8501"
+    assert (tmp_path/"digest.md").read_text(encoding="utf-8").endswith(f"[Open the board]({expected})\n")
 
 
 def test_golden_workflow(tmp_path, cache):
