@@ -120,6 +120,7 @@ def bank(root, path):
         if missing := fields.difference(entries.fieldnames):
             raise ValueError(f"missing CSV fields: {', '.join(sorted(missing))}")
         seen = set()
+        last_by_account = {}
         while True:
             row = entries.line_num + 1
             entry = next(entries, None)
@@ -127,17 +128,28 @@ def bank(root, path):
                 break
             if None in entry or any(v is None for v in entry.values()):
                 raise ValueError("wrong number of CSV fields")
-            signature = tuple(entry.items())
-            if signature in seen:
-                continue
-            seen.add(signature)
             d = iso(entry["Transaction Date"])
             desc = entry["Transaction Description"].strip()
             code = entry["Transaction Type"]
             card = re.match(r"CARD (\d{4}) ", desc)
-            amount = gbp(entry["Credit Amount"] or 0) - gbp(entry["Debit Amount"] or 0)
-            if not Decimal(str(amount)).is_finite():
+            credit = Decimal((entry["Credit Amount"] or "0").replace(",", ""))
+            debit = Decimal((entry["Debit Amount"] or "0").replace(",", ""))
+            delta = credit - debit
+            if not delta.is_finite():
                 raise ValueError("Credit Amount and Debit Amount must be finite")
+            signature = tuple(entry.items())
+            account = (entry.get("Sort Code"), entry.get("Account Number"))
+            last_signature, last_balance = last_by_account.get(account, (None, None))
+            balance = Decimal(entry["Balance"].replace(",", "")) if entry.get("Balance") else None
+            if signature in seen:
+                if balance is not None and last_balance is not None:
+                    if last_balance + delta != balance:
+                        continue
+                elif signature == last_signature:
+                    continue
+            seen.add(signature)
+            last_by_account[account] = (signature, balance)
+            amount = float(delta)
             kind = kinds.get(code, "other")
             if desc == "THAMESIDE CARD SERVICES":
                 kind = "transfer"
