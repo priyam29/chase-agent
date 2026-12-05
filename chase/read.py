@@ -277,6 +277,8 @@ def item_claims(items, text, mentioned):
 
 
 def is_question(text, shared_mark=False):
+    if re.match(r"\s*can confirm\b", text, re.I):
+        return text.rstrip().endswith("?")
     if shared_mark and re.search(
             rf"^\s*(?:{QUESTION_START}|(?:is|are|was|were|did|does|do|can|could|would|will|should)\b)"
             rf"|,\s*{CONFIRMATION_END}\s*$", text, re.I):

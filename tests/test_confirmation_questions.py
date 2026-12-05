@@ -2,7 +2,7 @@ import pytest
 
 from chase.ask import draft
 from chase.find import item_from
-from chase.read import apply_replies
+from chase.read import apply_replies, is_question
 
 
 def test_confirmation_after_statement_question_is_not_an_explanation(tmp_path):
@@ -22,8 +22,14 @@ def test_confirmation_after_statement_question_is_not_an_explanation(tmp_path):
         ("question", f"{question} {confirmation}")]
 
 
+def test_can_confirm_with_an_explicit_question_mark_is_a_question():
+    assert is_question("Can confirm the £144 was for our market banner?")
+
+
 @pytest.mark.parametrize(("first_clause", "second_clause", "first_status", "first_answer", "facts_items"), [
     ("The £144 was for our banner and stand", "the £84 was for courier fees, right?",
+     "review", "answer", ["london"]),
+    ("Can confirm the £144 was for our market banner", "what date was the £84 payment?",
      "review", "answer", ["london"]),
     ("What date was the £144 payment", "the £84 was for courier fees, right?",
      "waiting_on_us", "question", ["banner", "london"]),
