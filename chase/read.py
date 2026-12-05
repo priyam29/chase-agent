@@ -7,7 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .find import item_from
-from .records import document, key, matches, safe_path, source
+from .records import document, key, matches, mismatch, safe_path, source
 
 LONDON = ZoneInfo("Europe/London")
 CHAT = re.compile(r"^\[(\d{2}/\d{2}/\d{4}, \d{2}:\d{2}:\d{2})\] ([^:]+): (.*)$")
@@ -188,11 +188,22 @@ def advice_item(msg, quote, run_at, type_="advice"):
     return item
 
 
+def same_explanation(first, second):
+    def purpose(text):
+        text = re.split(r"\bwas for\b", text.casefold(), maxsplit=1)[-1]
+        return set(re.findall(r"[a-z]+", text)) - {"a", "an", "the", "our", "same", "it"}
+    earlier, later = purpose(first), purpose(second)
+    return first.casefold() == second.casefold() or (
+        bool(earlier and later) and {"not", "no", "never"} & earlier == {"not", "no", "never"} & later
+        and (earlier <= later or later <= earlier))
+
+
 def apply_replies(state, messages, root, cache, sent_facts=None):
     run_at = state["run_at"]
     items = state["items"]
     sent_facts = sent_facts or {}
     extras = []
+    seen_media = set()
     for msg in messages:
         text = msg["transcript"] or msg["body"]
         low = text.casefold()
@@ -203,6 +214,10 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                   if (path := safe_path(cache/"email_assets", name))]
         if paths:
             for base, path, proof in paths:
+                digest = key(path.read_bytes())
+                if digest in seen_media:
+                    continue
+                seen_media.add(digest)
                 doc = document(base, path, cache)
                 linked = [i for i in items if i["status"] in {"open", "review", "waiting_on_us"} and doc
                           and doc["is_receipt"] and matches(i, doc)]
@@ -224,8 +239,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                         if item["status"] != "open":
                             continue
                         item["answers"].append(answer(msg, "document", text))
-                        item["next_action"] = (f"Attachment shows £{doc['total']:,.2f}; no unambiguous receipt match."
-                                               if doc else "Attachment could not be read as a receipt. Ask for clearer proof.")
+                        item["next_action"] = mismatch(item, doc)
                 else:
                     extras.append(advice_item(msg, text or "Document attachment did not match an open item.", run_at, "unrelated"))
             continue
@@ -264,7 +278,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                     quote = next((s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
                                   if "float" in s.casefold()), text)
                 prior = [a for a in item["answers"] if a["type"] == "answer"]
-                if prior and prior[-1]["quote"] != quote:
+                if prior and not same_explanation(prior[-1]["quote"], quote):
                     item["proposed"] = "Multiple explanations received. Compare the exact quotes and verify with Maya."
                     item["next_action"] = "Fiona to review potentially conflicting explanations."
                     transition(item, "fiona", "More than one differing explanation was received.", run_at)

@@ -124,11 +124,11 @@ def card_pdf(root, path, cache):
                                   "transfer" if credit else "card_payment", suffix[1])
 
 
-def field_money(lines, label):
+def field_money(lines, label, with_currency=False):
     for line in reversed(lines):
-        m = re.search(rf"(?:^|\s{{2,}})(?:{label})\s*(?:[:=]\s*)?[£$]\s*({MONEY})\s*$", line, re.I)
+        m = re.search(rf"(?:^|\s{{2,}})(?:{label})\s*(?:[:=]\s*)?([£$€])\s*({MONEY})\s*$", line, re.I)
         if m:
-            return gbp(m[1])
+            return (gbp(m[2]), {"£": "GBP", "$": "USD", "€": "EUR"}[m[1]]) if with_currency else gbp(m[2])
     return None
 
 
@@ -149,13 +149,15 @@ def document(root, path, cache):
     lines = [s.strip() for s in content.splitlines() if s.strip()]
     if not lines:
         return None
-    if any(re.search(r"\b(?:estimate|quote|quotation|pro[\s-]?forma)\b", line, re.I) for line in lines[:8]):
+    if (any(re.search(r"\b(?:estimate|quote|quotation|pro[\s-]?forma)\b", line, re.I) for line in lines[:8])
+            or re.search(r"\bnot\s+(?:an?\s+)?(?:invoice|receipt)\b|\bno\s+payment\s+(?:received|taken)\b", content, re.I)):
         return None
     is_image = path.suffix.lower() != ".pdf"
     issuer = re.split(r"\s{2,}", lines[0])[0]
-    d = re.search(rf"\b(?:[dp]ate)\s*:?\s*({DMY})", content, re.I)
+    d = re.search(rf"\b(?:[dp]ate)\s*:?\s*({DMY}|\d{{1,2}}\s+[A-Za-z]+\s+\d{{4}}|"
+                  r"\d{4}-\d{2}-\d{2})", content, re.I)
     charge = re.search(r"\bcard\s+ending\s+(\d{4})", content, re.I)
-    total = field_money(lines, r"total\s+(?:paid|payable|due|incl\.?(?:uding)?\s+VAT)|paid|total|amount\s+(?:paid|due)")
+    total = field_money(lines, r"total\s+(?:paid|payable|due|incl\.?(?:uding)?\s+VAT)|paid|total|amount\s+(?:paid|due)", True)
     if not d or total is None or not issuer:
         return None
     desc = next((re.sub(rf"\s*£\s*{MONEY}.*$", "", row).strip() for row in lines
@@ -166,20 +168,39 @@ def document(root, path, cache):
     vat_rate = re.search(r"\bVAT\s*\(\s*(\d+(?:\.\d+)?%)\s*\)", content, re.I)
     vat_reg = re.search(r"\b(?:VAT\s*(?:no\.?|number|reg(?:istration)?)\s*[:#]?\s*)(GB\s*\d[\d ]{8,14})", content, re.I)
     invoice = re.search(r"\bNumber\s{2,}([A-Z0-9-]+)", content)
-    receipt = is_image and bool(re.search(r"\bTOTAL(?:\s+PAID)?\s*£", content, re.I))
+    receipt = is_image and bool(re.search(r"\b(?:TOTAL|AMOUNT)\s+PAID\b|\bVAT\s+RECEIPT\b", content, re.I))
     receipt = receipt or bool(re.search(r"\bRECEIPT\b|(?:^|\s{2,})INVOICE\b", lines[0], re.I))
-    try:
-        doc_date = iso(d[1])
-    except ValueError:
+    doc_date = next((parsed for fmt in ("%d/%m/%Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d")
+                     if (parsed := date_in_format(" ".join(d[1].split()), fmt))), None)
+    if not doc_date:
         return None
     return {"id": ident, "client": "larkhall", "source": loc,
             "doc_type": "receipt" if receipt else "purchase_bill",
             "issuer": issuer, "number": invoice[1] if invoice else None,
-            "date": doc_date, "currency": "USD" if "USD" in lines[0] else "GBP", "total": total,
+            "date": doc_date, "currency": total[1], "total": total[0],
             "card": charge[1] if charge else None, "net": field_money(lines, r"net|subtotal(?: \(ex VAT\))?"),
             "vat": field_money(lines, r"VAT(?:\s*\([^)]*\))?"), "vat_rate": vat_rate[1] if vat_rate else None,
             "description": desc or None, "supplier_vat_number": vat_reg[1].strip() if vat_reg else None,
             "is_receipt": receipt}
+
+
+def date_in_format(text, fmt):
+    try:
+        return datetime.strptime(text, fmt).date().isoformat()
+    except ValueError:
+        return None
+
+
+def mismatch(item, doc):
+    if not doc or not doc["is_receipt"]:
+        return "Attachment is not readable proof of payment. Ask for a receipt or invoice."
+    if item["currency"] != doc["currency"]:
+        return f"Receipt currency {doc['currency']} does not match statement currency {item['currency']}."
+    if Decimal(str(item["amount"])) != Decimal(str(doc["total"])):
+        return f"Receipt amount {doc['total']:,.2f} does not match statement amount {item['amount']:,.2f}."
+    if abs((date.fromisoformat(item["date"]) - date.fromisoformat(doc["date"])).days) > 3:
+        return f"Receipt date {doc['date']} is outside the three-day window for statement date {item['date']}."
+    return "No unambiguous receipt match on merchant or card."
 
 
 def matches(item, doc):
