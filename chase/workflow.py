@@ -149,7 +149,7 @@ def nudge(out, item_ids, *, reviewer):
         pending = next((m for m in outbox if m["status"] == "draft"), None)
         if pending and pending["kind"] == "facts_reply":
             raise ValueError("Send the pending statement details before drafting a reminder.")
-        previous = set(pending["item_ids"]) & waiting.keys() if pending else set()
+        previous = set(pending["item_ids"]) & waiting.keys() if pending and pending["kind"] == "reminder" else set()
         combined = previous | set(item_ids)
         if pending and pending["kind"] == "reminder" and combined == previous:
             return pending
