@@ -56,6 +56,12 @@ def test_reference_cross_check_preserves_sheet_row_and_pdf_page(tmp_path, monkey
     assert workbook_rows(item, report) == [found]
     assert item["status"] == "open"
 
+    (books/"unreadable.xlsx").write_bytes(b"not a workbook")
+    partial = cross_check(tmp_path, tmp_path, tmp_path/"cache")
+    assert partial["rows"] == report["rows"]
+    assert partial["unlisted_receipts"] == []
+    assert partial["unverified_receipts"] == report["unlisted_receipts"]
+
 
 def test_reference_cross_check_finds_nested_receipt(tmp_path, monkeypatch):
     books = tmp_path/"spreadsheet"

@@ -206,6 +206,25 @@ def test_board_golden_and_review_button(tmp_path, cache, monkeypatch):
     assert any("Needs you</span><strong>1" in block.value for block in app.markdown)
 
 
+def test_board_marks_unmatched_receipts_unverified_after_workbook_failure(tmp_path, cache, monkeypatch):
+    pack, out = tmp_path/"pack", tmp_path/"board-out"
+    shutil.copytree(DEMO, pack)
+    books = pack/"clients/larkhall/spreadsheet"
+    for book in books.glob("*.xlsx"):
+        book.write_bytes(b"not a workbook")
+    monkeypatch.setenv("PACK_ROOT", str(pack))
+    monkeypatch.setenv("CHASE_OUT", str(out))
+    monkeypatch.setenv("CHASE_CACHE", str(cache))
+    run(pack, out, cache)
+
+    app = AppTest.from_file(str(ROOT/"board/app.py"), default_timeout=30).run()
+
+    assert not app.exception
+    assert any("Costs cross-check unavailable" in warning.value for warning in app.warning)
+    options = next(box.options for box in app.selectbox if box.label == "Inspect a discrepancy")
+    assert options and all("could not verify in Costs" in option for option in options)
+
+
 def test_board_preview_cannot_reset_live_decisions_or_send_drafts(tmp_path, cache, monkeypatch):
     pack, out = tmp_path/"pack", tmp_path/"board-out"
     shutil.copytree(DEMO, pack)

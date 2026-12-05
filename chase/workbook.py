@@ -54,15 +54,17 @@ def read_rows(root, path):
 
 
 def cross_check(root, folder, cache):
-    report = {"rows": [], "unlisted_receipts": [], "warnings": []}
+    report = {"rows": [], "unlisted_receipts": [], "unverified_receipts": [], "warnings": []}
     books = sorted((folder/"spreadsheet").glob("*.xlsx"))
     if not books:
         report["warnings"].append(f"No Costs workbook in {source(root, folder/'spreadsheet')['file']}.")
         return report
+    costs_complete = True
     for path in books:
         try:
             report["rows"].extend(list(read_rows(root, path)))
         except (OSError, ValueError, KeyError, BadZipFile, InvalidFileException, ParseError) as exc:
+            costs_complete = False
             report["warnings"].append(f"{source(root, path)['file']}: Costs cross-check unavailable ({exc}).")
     receipts = {}
     for path in sorted(p for p in (folder/"receipts").rglob("*") if p.is_file() and p.suffix.lower() == ".pdf"):
@@ -81,8 +83,8 @@ def cross_check(root, folder, cache):
                   if candidates else "no PDF reference match" if row["ref"] else "no workbook reference")
         row.update(reference_status=status, receipts=candidates)
     seen = {row["ref"] for row in report["rows"]}
-    report["unlisted_receipts"] = [{"ref": ref, "receipts": locators} for ref, locators in receipts.items()
-                                   if ref not in seen]
+    bucket = "unlisted_receipts" if costs_complete else "unverified_receipts"
+    report[bucket] = [{"ref": ref, "receipts": locators} for ref, locators in receipts.items() if ref not in seen]
     return report
 
 

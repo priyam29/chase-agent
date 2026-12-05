@@ -554,6 +554,8 @@ if cross_check := state.get("workbook_check"):
         options = [(f"{row['supplier']} · {row['ref'] or 'no reference'} · row {row['source']['row']}", row)
                    for row in discrepancies]
         options += [(f"{row['ref']} · receipt reference not in Costs", row) for row in cross_check["unlisted_receipts"]]
+        options += [(f"{row['ref']} · could not verify in Costs", row)
+                    for row in cross_check.get("unverified_receipts", [])]
         if options:
             idx = st.selectbox("Inspect a discrepancy", range(len(options)), format_func=lambda n: options[n][0])
             row = options[idx][1]
