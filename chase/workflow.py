@@ -138,12 +138,17 @@ def run(root, out, cache, step="run", period="26A3", include_replies=True):
 
 
 def refresh_drafts(state, outbox, follow_up, propose=True):
-    history = {m["id"]: m for m in outbox if m["status"] != "draft"}
+    inactive = {"draft", "suspended"}
+    history = {m["id"]: m for m in outbox if m["status"] not in inactive}
     pending = draft(state, follow_up) if propose else []
+    facts_first = any(m["kind"] == "facts_reply" and m["status"] in {"draft", "delivery_uncertain"}
+                      for m in [*history.values(), *pending])
+    suspended = [{**m, "status": "suspended"} for m in outbox
+                 if m["status"] in inactive and m["kind"] != "facts_reply" and m.get("edited_at")] if facts_first else []
     if any(m["status"] == "delivery_uncertain" for m in history.values()):
         pending = []
-    elif propose and not any(m["kind"] == "facts_reply" for m in pending):
-        queued = next((m for m in outbox if m["status"] == "draft" and m["kind"] == "reminder"), None)
+    elif propose and not facts_first:
+        queued = next((m for m in outbox if m["status"] in inactive and m["kind"] == "reminder"), None)
         if queued:
             items = [i for i in state["items"] if message_covers(i, queued) and i["status"] == "open"]
             if items:
@@ -151,10 +156,11 @@ def refresh_drafts(state, outbox, follow_up, propose=True):
     for m in pending:
         while (prior := history.get(m["id"])) and prior["status"] == "failed":
             m["id"] = "out-" + key(m["id"] + prior["resolved_at"])
-        previous = next((p for p in outbox if p["id"] == m["id"] and p["status"] == "draft"), None)
+        previous = next((p for p in outbox if p["id"] == m["id"] and p["status"] in inactive
+                         and p["transaction_ids"] == m["transaction_ids"]), None)
         if previous and previous.get("edited_at"):
             m.update({k: previous[k] for k in ("text", "original_text", "edited_at", "edited_by")})
-    return [*history.values(), *(m for m in pending if m["id"] not in history)]
+    return [*history.values(), *suspended, *(m for m in pending if m["id"] not in history)]
 
 
 def nudge(out, item_ids, *, reviewer):
