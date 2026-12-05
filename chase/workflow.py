@@ -9,7 +9,7 @@ from pathlib import Path
 from .ask import draft, facts_valid, reminder
 from .find import find
 from .read import apply_replies, collect, transition
-from .records import DEMO, ROOT, dump, load
+from .records import DEMO, ROOT, dump, key, load
 from .send import selected_sender
 
 
@@ -131,6 +131,9 @@ def refresh_drafts(state, outbox, follow_up, propose=True):
             items = [i for i in state["items"] if message_covers(i, queued) and i["status"] == "open"]
             if items:
                 pending = [reminder(state, items, queued["drafted_at"])]
+    for m in pending:
+        while (prior := history.get(m["id"])) and prior["status"] == "failed":
+            m["id"] = "out-" + key(m["id"] + prior["resolved_at"])
     return [*history.values(), *(m for m in pending if m["id"] not in history)]
 
 
@@ -233,26 +236,59 @@ def approve_send(out, ident, text, *, approver=None, retry=False):
         msg.update(text=text, status="delivery_uncertain", approved_by=approver,
                    original_text=original, edited_by=approver if text != original else None,
                    attempted_at=stamp, attempt_destination=destination)
+        if msg["kind"] == "facts_reply":
+            msg["answered_questions"] = {item_key(i): latest_question(i) for i in items}
         dump(out/"outbox.json", outbox)
         try:
             via = sender.send({**msg, "sent_at": stamp})
         except Exception as exc:
-            raise ValueError("Delivery could not be confirmed. Check the destination before explicitly retrying.") from exc
-        msg.update(status="sent", sent_at=stamp, delivered_via=via)
-        for item in items:
-            previous = item["status"]
-            question = next((a["message_id"] for a in reversed(item["answers"]) if a["type"] == "question"), None)
-            facts = msg["kind"] == "facts_reply"
-            note = f"{approver} approved delivery to {via}."
-            if facts and previous == "waiting_on_us":
-                transition(item, "open", note, stamp, approver)
-                item["next_action"] = "Waiting for Maya’s receipt or explanation."
-            append(out, {"at": stamp, "who": approver, "item_id": item["id"], "item_key": item_key(item),
-                         "action": "facts_sent" if facts else "send", "from_status": previous,
-                         "to_status": item["status"], "note": note, "next_action": item["next_action"],
-                         "edited_by": msg["edited_by"],
-                         "message_id": question if facts else msg["id"]})
+            raise ValueError("Delivery could not be confirmed. Check the destination and record the outcome.") from exc
+        record_delivery(out, msg, items, via, stamp, approver)
         if msg["kind"] == "facts_reply":
             outbox = refresh_drafts(state, outbox, True)
         write_outputs(out, state, outbox)
         return via
+
+
+def latest_question(item):
+    return next((a["message_id"] for a in reversed(item["answers"]) if a["type"] == "question"), None)
+
+
+def record_delivery(out, msg, items, via, stamp, reviewer):
+    msg.update(status="sent", sent_at=stamp, delivered_via=via)
+    facts = msg["kind"] == "facts_reply"
+    note = f"{reviewer} confirmed delivery to {via}."
+    for item in items:
+        previous = item["status"]
+        question = msg.get("answered_questions", {}).get(item_key(item))
+        if facts and not question:
+            continue
+        next_action = "Waiting for Maya’s receipt or explanation."
+        if facts and previous == "waiting_on_us" and question == latest_question(item):
+            transition(item, "open", note, stamp, reviewer)
+            item["next_action"] = next_action
+        append(out, {"at": stamp, "who": reviewer, "item_id": item["id"], "item_key": item_key(item),
+                     "action": "facts_sent" if facts else "send", "from_status": "waiting_on_us" if facts else previous,
+                     "to_status": "open" if facts else item["status"], "note": note,
+                     "next_action": next_action if facts else item["next_action"],
+                     "edited_by": msg.get("edited_by"), "message_id": question if facts else msg["id"]})
+
+
+def resolve_delivery(out, ident, *, delivered, reviewer):
+    with lock(out):
+        state = load(out/"open_items.json", {})
+        outbox = load(out/"outbox.json", [])
+        msg = next((m for m in outbox if m["id"] == ident and m["status"] == "delivery_uncertain"), None)
+        if not msg:
+            raise ValueError("That delivery is no longer awaiting confirmation.")
+        at = now()
+        if delivered:
+            items = [i for i in state["items"] if message_covers(i, msg)]
+            record_delivery(out, msg, items, msg["attempt_destination"], msg["attempted_at"], reviewer)
+        else:
+            msg["status"] = "failed"
+        msg.update(resolved_at=at, resolved_by=reviewer)
+        append(out, {"at": at, "who": reviewer, "action": "resolve_delivery", "item_id": None,
+                     "message_id": ident, "from_status": "delivery_uncertain", "to_status": msg["status"],
+                     "note": "Reviewer confirmed delivery." if delivered else "Reviewer confirmed non-delivery."})
+        write_outputs(out, state, refresh_drafts(state, outbox, msg["kind"] != "chase"))

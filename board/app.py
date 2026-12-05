@@ -13,7 +13,7 @@ from chase.find import day, find, money
 from chase.read import CHAT, decode_text
 from chase.records import InputError, bank_text, extract, key, load, safe_path
 from chase.send import selected_sender
-from chase.workflow import approve_send, chase_status, decide, events, nudge, run, settings, summarize
+from chase.workflow import approve_send, chase_status, decide, events, nudge, resolve_delivery, run, settings, summarize
 
 st.set_page_config(page_title="Chase Desk · Keane & Keith", page_icon="☕", layout="wide")
 ROOT, OUT, CACHE = settings()
@@ -294,7 +294,7 @@ for m in drafts:
         label = "Delivery uncertain" if m["status"] == "delivery_uncertain" else "Draft"
         st.markdown(f'<span class="kk-label">WhatsApp &nbsp; / &nbsp; {kind} &nbsp; / &nbsp; {label}</span>',
                     unsafe_allow_html=True)
-        st.write(f"Client: {m['to']} · Delivery: {destination or 'Not configured'}")
+        st.write(f"Client: {m['to']} · Delivery: {m.get('attempt_destination') or destination or 'Not configured'}")
         st.markdown(f'<div class="kk-msg">{escape(m["text"])}</div>', unsafe_allow_html=True)
         with st.expander("Statement sources for this draft"):
             for i in state["items"]:
@@ -304,11 +304,18 @@ for m in drafts:
         text = m["text"]
         if preview:
             continue
-        retry = m["status"] == "delivery_uncertain"
-        if retry:
-            st.warning(f"Delivery to {m['attempt_destination']} was not confirmed. Check the recipient before retrying.")
-        else:
-            text = st.text_area("Edit message to Maya", text, height=185, key=f"{m['id']}-edit")
+        if m["status"] == "delivery_uncertain":
+            st.warning("Check the recipient or provider, then record what happened. Neither action sends a message.")
+            for col, (caption, delivered) in zip(st.columns(2), (("Mark delivered", True), ("Mark not delivered", False))):
+                if col.button(caption, key=f"{m['id']}-resolve-{delivered}"):
+                    try:
+                        resolve_delivery(OUT, m["id"], delivered=delivered, reviewer="Tom")
+                        st.session_state.notice = "Delivery outcome recorded."
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+            continue
+        text = st.text_area("Edit message to Maya", text, height=185, key=f"{m['id']}-edit")
         if m["kind"] == "facts_reply":
             st.caption("Edit the greeting or sign-off if needed; keep the statement details unchanged.")
             question = next((a for i in state["items"] if i["id"] in m["item_ids"]
@@ -320,11 +327,9 @@ for m in drafts:
                            f"{interval.seconds // 3600}h at the demo run.")
         if destination_error:
             st.error(destination_error)
-        confirmed = st.checkbox("I checked that the previous attempt did not arrive", key=f"{m['id']}-verify") if retry else True
-        if st.button("Retry uncertain delivery" if retry else "Approve and send", key=f"{m['id']}-send",
-                     type="primary", disabled=not confirmed or not destination):
+        if st.button("Approve and send", key=f"{m['id']}-send", type="primary", disabled=not destination):
             try:
-                via = approve_send(OUT, m["id"], text, approver="Tom", retry=retry)
+                via = approve_send(OUT, m["id"], text, approver="Tom")
                 st.session_state.notice = f"Approved and sent to {via}."
                 st.rerun()
             except ValueError as exc:
