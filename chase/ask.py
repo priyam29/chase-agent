@@ -25,7 +25,8 @@ def message(state, kind, items, text, context=""):
 
 
 def draft(state, follow_up):
-    waiting = [i for i in state["items"] if i["status"] == "open"]
+    chase_items = [i for i in state["items"] if i.get("queue") != "additional" and i["kind"] != "not_chase_item"]
+    waiting = [i for i in chase_items if i["status"] == "open"]
     facts = []
     for item in state["items"]:
         if item["status"] == "waiting_on_us":
@@ -38,10 +39,18 @@ def draft(state, follow_up):
     intake = waiting[:7]
     intro = (f"Hi Maya, thanks for getting back to us. Just {len(waiting)} still to check:"
              if follow_up else "Hi Maya, could you help us check these payments?")
+    if follow_up:
+        proof = [a for i in chase_items for a in i["answers"]]
+        progress = sum(i["status"] in {"cleared", "review", "closed"} for i in chase_items)
+        if progress and any(a["channel"] == "voice_note" for a in proof) and any(a.get("attachment", "").lower().endswith((".jpg", ".jpeg", ".png")) for a in proof):
+            intro = (f"Hi Maya, thanks for the photos and the voice note. We've taken {progress} of {len(chase_items)} "
+                     f"off this chase. Just {len(waiting)} still to check:")
     questions = []
     for n, item in enumerate(intake, 1):
         if follow_up and any(a["type"] in {"promise", "unknown"} for a in item["answers"]):
             question = f"{subject(item)}. Any luck finding it in your emails?"
+        elif follow_up and item["kind"] == "missing_receipt" and "PRINT" in item["payee"].split():
+            question = f"{subject(item)}. Could you send a receipt or invoice?"
         else:
             question = item["question"]
         questions.append(f"{n}. {question}")

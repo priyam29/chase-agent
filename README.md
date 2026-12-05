@@ -44,7 +44,7 @@ Copy `.env.example` to `.env`, set values for a phone or inbox **you control**, 
 
 ### Boundaries
 
-- The bundled pack omits several other receipts as well as the seven chase examples. The configurable demo policy separates low-value, recurring and explicitly labelled referral gaps into **Internal reconciliation**; these rows are not marked cleared or counted as client chases. The finder does not read Tom’s query-list answer key. The prior quarter check also flags other insufficiently documented payments in addition to the £250 reimbursement.
+- Every unexplained payment stays in the open-items list. The first chase batch starts with cash withdrawals and unidentified online debit payments, then prioritizes larger card payments across distinct merchants. The seven-question limit applies to this batch, not to which payments are listed. All other unmatched payments are in **Additional open items** with their original sources. The finder does not read Tom’s query-list answer key.
 - Card spend from 21–30 November is not inferred: the statement to 20 December is missing. VAT treatment, accounting entries, formal advice, and filing always remain with the firm.
 - Rule-based classification and local OCR intentionally favor conservative matching. Unreadable or ambiguous files do not clear transactions. No speech-to-text or generative model is required. The demo calendar is fixed at the sample run time (7 Dec 2026).
 

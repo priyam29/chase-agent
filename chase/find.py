@@ -1,5 +1,4 @@
 import re
-from collections import Counter
 from datetime import date
 from decimal import Decimal
 
@@ -78,8 +77,11 @@ def item_from(tx, ident, run_at):
 
 def find(root, cache, period="26A3"):
     cfg = load(ROOT/"config/larkhall.json", {})
-    obligations = load(root/"firm/hmrc-api/vat-obligations-larkhall.json", {})["obligations"]
+    obligations_path = root/"firm/hmrc-api/vat-obligations-larkhall.json"
+    obligations = load(obligations_path, {})["obligations"]
     p = next(entry for entry in obligations if entry["periodKey"] == period)
+    period_line = next((n for n, line in enumerate(obligations_path.read_text().splitlines(), 1)
+                        if re.search(rf'"periodKey"\s*:\s*"{period}"', line)), 1)
     prior = root / "worked-examples/larkhall"
     current = prior if period == "26A2" else root / "clients/larkhall"
     folders = [current, prior] if current != prior else [current, root/"clients/larkhall"]
@@ -91,39 +93,43 @@ def find(root, cache, period="26A3"):
     txs = sorted((t for t in txs if p["start"] <= t["date"] <= p["end"]),
                  key=lambda t: (t["date"], t["id"]))
     outflows = [t for t in txs if t["amount"] < 0]
-    repeats = Counter(t["counterparty"] for t in outflows)
-    gaps, internal = [], []
+    gaps = []
     for tx in outflows:
-        payee = tx["counterparty"]
         if tx["type"] in {"transfer", "fee"}:
             continue
         test = {"payee": payee, "date": tx["date"], "amount": -tx["amount"], "card": tx["card"], "currency": "GBP"}
-        match = next((doc for doc in docs if matches(test, doc)), None)
-        explained = known_bank(root, cache, tx, docs, folders) if not tx["card"] and not match else None
+        explained = known_bank(root, cache, tx, docs, folders) if not tx["card"] else None
+        match = next((doc for doc in docs if matches(test, doc)), None) if not explained else None
         if match or explained:
             tx["documents"] = [match["source"]["file"] if match else explained[0]]
             continue
-        reason = None
-        if tx["card"] and test["amount"] < cfg["routine_card_internal_below"]:
-            reason = "Below the demo’s client-chase threshold. No receipt matched; review internally, not cleared."
-        elif tx["card"] and repeats[payee] > 1 and test["amount"] < cfg["repeat_card_internal_below"]:
-            reason = "Repeat merchant below the demo’s repeat-spend threshold. No receipt matched; review internally."
-        elif not tx["card"] and re.search(r"\bREF THANKS\b", payee):
-            reason = "Bank reference suggests a referral payment; verify purpose and evidence internally."
-        if reason:
-            internal.append({**test, "status": "open", "source": tx["source"], "why": reason})
-        else:
-            gaps.append(tx)
+        gaps.append(tx)
     cash = [t for t in gaps if t["type"] == "cash"]
-    bank_gaps = [t for t in gaps if t["type"] != "cash" and t["card"] != "5678"]
-    credit = [t for t in gaps if t["card"] == "5678"]
+    unknown_debits = [t for t in gaps if t["card"] == "1234" and t["counterparty"].endswith(" DIRECT ONLINE")]
+    card_candidates = {}
+    for tx in sorted((t for t in gaps if t["card"]), key=lambda t: t["amount"]):
+        card_candidates.setdefault(tx["counterparty"], tx)
+    first = {t["id"] for t in [*cash, *unknown_debits]}
+    ranked = [*cash, *unknown_debits, *(t for t in card_candidates.values() if t["id"] not in first)]
+    ranked_ids = {t["id"] for t in ranked}
+    ranked += [t for t in gaps if t["id"] not in ranked_ids]
+    chase_ids = {t["id"] for t in ranked[:7]}
+    cash = [t for t in cash if t["id"] in chase_ids]
+    bank_gaps = [t for t in gaps if t["id"] in chase_ids and t["type"] != "cash" and t["card"] != "5678"]
+    credit = [t for t in gaps if t["id"] in chase_ids and t["card"] == "5678"]
     items = [item_from(t, f"LAR-{period}-{i:02}", cfg["demo_run_at"])
              for i, t in enumerate(cash + bank_gaps, 1)]
     items += [item_from(t, f"LAR-{period}-{len(items)+1:02}{chr(97+i)}", cfg["demo_run_at"])
               for i, t in enumerate(credit)]
+    for tx in gaps:
+        if tx["id"] not in chase_ids:
+            item = item_from(tx, f"LAR-{period}-extra-{tx['id'].removeprefix('lar-')}", cfg["demo_run_at"])
+            item.update(queue="additional", next_action="No matching evidence. Review separately from this chase batch.")
+            items.append(item)
     statement_end = max((f.stem[-10:] for f in card_paths), default=None)
     return {"client": "larkhall", "client_name": cfg["client_name"], "contact": cfg["contact"],
             "period": {"start": p["start"], "end": p["end"], "vat_period": period, "due": p["due"]},
             "chase_sent_at": cfg["chase_sent_at"], "run_at": cfg["demo_run_at"],
-            "items": items, "internal_items": internal, "card_through": statement_end,
+            "items": items, "period_source": source(root, obligations_path, line=period_line),
+            "card_through": statement_end,
             "statement_gap": statement_end is None or statement_end < p["end"]}, txs, docs

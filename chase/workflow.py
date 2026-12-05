@@ -52,8 +52,9 @@ def item_key(item):
 
 def summarize(state, outbox):
     statuses = [i["status"] for i in state["items"]]
+    waiting = sum(i["status"] == "open" and i.get("queue") != "additional" for i in state["items"])
     return (statuses.count("review") + statuses.count("fiona"), statuses.count("cleared"),
-            statuses.count("open"), sum(m["status"] == "draft" for m in outbox))
+            waiting, sum(m["status"] == "draft" for m in outbox))
 
 
 def write_outputs(out, state, outbox):

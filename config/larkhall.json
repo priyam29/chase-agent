@@ -5,7 +5,5 @@
   "channel": "whatsapp",
   "period": "26A3",
   "chase_sent_at": "2026-11-27T14:15:00+00:00",
-  "demo_run_at": "2026-12-07T02:14:00+00:00",
-  "routine_card_internal_below": 65,
-  "repeat_card_internal_below": 80
+  "demo_run_at": "2026-12-07T02:14:00+00:00"
 }

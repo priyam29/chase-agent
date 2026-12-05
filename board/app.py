@@ -132,7 +132,7 @@ if preview:
 
 for col, count, label, detail, tone in zip(st.columns(4), summarize(state, outbox),
     ("Needs you", "Cleared overnight", "Waiting on Maya", "Messages to approve"),
-    ("Human judgement", "Matched receipt evidence", "Evidence still outstanding", "Nothing sends automatically"),
+    ("Human judgement", "Matched receipt evidence", "In the current chase batch", "Nothing sends automatically"),
     ("#b98a3f", "#367751", "#83968b", "#4c6a93")):
     col.markdown(f'<div class="kk-stat" style="--tone:{tone}"><span>{label}</span><strong>{count}</strong>'
                  f'<small>{detail}</small></div>', unsafe_allow_html=True)
@@ -240,6 +240,11 @@ for m in drafts:
                     unsafe_allow_html=True)
         st.markdown(f"**To: {m['to']}**")
         st.markdown(f'<div class="kk-msg">{escape(m["text"])}</div>', unsafe_allow_html=True)
+        with st.expander("Statement sources for this draft"):
+            for i in state["items"]:
+                if i["id"] in m["item_ids"]:
+                    st.write(item_title(i))
+                    source_detail(i["source"], f"{m['id']}-{i['id']}")
         text = m["text"]
         if preview:
             continue
@@ -300,7 +305,7 @@ if state["statement_gap"]:
     st.info(f"Statement gap: credit card coverage through {through}. The statement to 20 Dec is not yet available; "
             "no items were inferred for the unobserved dates.")
 for item in state["items"]:
-    if item["status"] in {"open", "waiting_on_us"}:
+    if item["status"] in {"open", "waiting_on_us"} and item.get("queue") != "additional":
         item_detail(item)
 
 heading("Cleared overnight", "Receipts matched by amount, date and merchant or card. VAT flags remain for Tom.")
@@ -308,12 +313,20 @@ for item in state["items"]:
     if item["status"] == "cleared":
         item_detail(item)
 
-if state["internal_items"]:
-    with st.expander(f"Internal reconciliation · {len(state['internal_items'])} other unmatched lines"):
-        st.caption("Outside the demo client chase, not closed. Amounts and statement references remain visible.")
-        st.dataframe([{"Date": i["date"], "Payee": i["payee"], "Amount": money(i["amount"]), "Reason": i["why"],
-                       "Source": i["source"]["file"] + " · " + " / ".join(f"{k} {v}" for k, v in i["source"].items() if k != "file")}
-                      for i in state["internal_items"]], hide_index=True)
+additional = {i["id"]: i for i in state["items"] if i.get("queue") == "additional" and i["status"] in {"open", "waiting_on_us"}}
+if additional:
+    heading(f"Additional open items · {len(additional)}",
+            "Unmatched and still open; not included in the current seven-question chase batch.")
+    picker = st.selectbox("Inspect an additional open item", list(additional),
+                          format_func=lambda ident: f"{day(additional[ident]['date'])} · {item_title(additional[ident])}")
+    source_detail(additional[picker]["source"], f"additional-{picker}")
+    st.dataframe([{"Date": i["date"], "Payee": i["payee"], "Amount": money(i["amount"]),
+                   "Status": i["status"], "Source": i["source"]["file"] + " · " +
+                   " / ".join(f"{k} {v}" for k, v in i["source"].items() if k != "file")}
+                  for i in additional.values()], hide_index=True)
+if state.get("period_source"):
+    with st.expander("VAT deadline source"):
+        source_detail(state["period_source"], "period-deadline")
 if preview:
     st.stop()
 with st.expander("Audit log and working papers"):

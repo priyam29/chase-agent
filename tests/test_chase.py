@@ -35,7 +35,7 @@ def test_golden_workflow(tmp_path, cache):
     assert initial[0]["kind"] == "chase"
     assert len([s for s in initial[0]["text"].splitlines() if s[:1].isdigit()]) == 7
     assert base["statement_gap"] and base["card_through"] == "2026-11-20"
-    items = base["items"]
+    items = [i for i in base["items"] if i.get("queue") != "additional"]
     assert [(i["id"], i["date"], i["payee"], i["amount"], i["card"]) for i in items] == [
         (f"LAR-26A3-{suffix}", d, payee, amount, card) for suffix, d, payee, amount, card, _ in EXPECTED
     ]
