@@ -163,9 +163,10 @@ def advice_item(msg, quote, run_at, type_="advice"):
     return item
 
 
-def apply_replies(state, messages, root, cache):
+def apply_replies(state, messages, root, cache, sent_facts=None):
     run_at = state["run_at"]
     items = state["items"]
+    sent_facts = sent_facts or {}
     extras = []
     for msg in messages:
         text = msg["transcript"] or msg["body"]
@@ -247,4 +248,9 @@ def apply_replies(state, messages, root, cache):
                 item["answers"].append(answer(msg, kind, quote))
                 continue
             item["answers"].append(answer(msg, kind, text))
+            if kind == "question" and item["status"] == "waiting_on_us":
+                event = sent_facts.get((item.get("transaction_id") or item["id"], msg["id"]))
+                if event:
+                    transition(item, event["to_status"], event["note"], event["at"], event["who"])
+                    item["next_action"] = event["next_action"]
     items.extend({item["id"]: item for item in extras}.values())

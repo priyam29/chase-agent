@@ -76,16 +76,12 @@ def write_outputs(out, state, outbox):
 def replay(state, trail):
     by = {item_key(item): item for item in state["items"]}
     for event in trail:
-        if event["action"] not in {"approve", "ask_again", "move_to_advice", "facts_sent"}:
+        if event["action"] not in {"approve", "ask_again", "move_to_advice"}:
             continue
         item = by.get(event.get("item_key"))
         if not item:
             continue
-        if event["action"] == "facts_sent":
-            last = next((a["message_id"] for a in reversed(item["answers"]) if a["type"] == "question"), None)
-            if event["message_id"] != last or item["status"] != "waiting_on_us":
-                continue
-        elif event["from_status"] != item["status"]:
+        if event["from_status"] != item["status"]:
             # Don't let an old approval suppress genuinely new evidence.
             continue
         transition(item, event["to_status"], event["note"], event["at"], event["who"])
@@ -104,13 +100,14 @@ def run(root, out, cache, step="run", period="26A3", include_replies=True):
             config = load(ROOT/"config/larkhall.json", {})
             messages = collect(root, cache, datetime.fromisoformat(state["chase_sent_at"]), config["contact_name"],
                                state["run_at"])
-            apply_replies(state, messages, root, cache)
+            sent_facts = {(e["item_key"], e["message_id"]): e for e in trail if e["action"] == "facts_sent"}
+            apply_replies(state, messages, root, cache, sent_facts)
         agent_logged = {(e["item_id"], e["at"], e["from_status"], e["to_status"], e["note"])
                         for e in trail if e["who"] == "agent"}
         for item in state["items"]:
             for change in item["history"]:
                 signature = (item["id"], change["at"], change["from"], change["to"], change["why"])
-                if signature not in agent_logged:
+                if change["by"] == "agent" and signature not in agent_logged:
                     audit_item(out, item, change)
         replay(state, trail)
         sent = {m["id"]: m for m in previous if m["status"] == "sent"}
