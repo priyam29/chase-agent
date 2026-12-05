@@ -148,7 +148,8 @@ def refresh_drafts(state, outbox, follow_up, propose=True, *, retry_reminder=Non
                  and (m.get("edited_at") or m["kind"] == "reminder")] if facts_first else []
     queued = retry_reminder or next((m for m in outbox if m["status"] in inactive and m["kind"] == "reminder"), None)
     if propose and queued:
-        items = [i for i in state["items"] if message_covers(i, queued) and i["status"] == "open"]
+        eligible = {"open", "waiting_on_us"} if facts_first else {"open"}
+        items = [i for i in state["items"] if message_covers(i, queued) and i["status"] in eligible]
         if items:
             replacement = reminder(state, items, queued["resolved_at"] if retry_reminder else queued["drafted_at"])
             if facts_first and retry_reminder:
