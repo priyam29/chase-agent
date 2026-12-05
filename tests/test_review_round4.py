@@ -24,6 +24,16 @@ def test_invoice_estimate_is_not_proof(tmp_path, monkeypatch, heading):
     assert document(tmp_path, path, tmp_path / "cache") is None
 
 
+@pytest.mark.parametrize("label", ["Invoice Quote Reference:", "Invoice  Quote Reference:"])
+def test_invoice_quote_reference_label_is_not_a_quote_heading(tmp_path, monkeypatch, label):
+    path = tmp_path / "invoice.pdf"
+    path.touch()
+    monkeypatch.setattr("chase.records.extract", lambda *_: (
+        f"VAUXHALL PACKAGING CO  INVOICE\nDate: 09/09/2026\n{label} Q-101\nTOTAL £68.40"))
+    parsed = document(tmp_path, path, tmp_path / "cache")
+    assert parsed and parsed["is_receipt"] and parsed["total"] == 68.40
+
+
 @pytest.mark.parametrize("with_prior_replies", [True, False])
 def test_saved_chase_edit_survives_facts_reply(workspace, with_prior_replies):
     pack, out, cache = workspace

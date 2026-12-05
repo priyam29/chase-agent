@@ -207,7 +207,7 @@ def document(root, path, cache):
     if not lines:
         return None
     if (any(re.search(r"(?:^|\s{2,})(?:(?:invoice\s+)?(?:estimate|quote|quotation)(?=\s*(?:$|[:#]|\d|(?:no\.?|number|reference)\b))|pro[\s-]?forma\b)", line, re.I)
-            for line in lines)
+            for line in lines if not re.match(r"^invoice\s+quot(?:e|ation)\s+reference\s*:", line, re.I))
             or re.search(r"\bnot\s+(?:an?\s+)?(?:invoice|receipt)\b|\bno\s+payment\s+(?:received|taken)\b", content, re.I)):
         return None
     is_image = path.suffix.lower() != ".pdf"
