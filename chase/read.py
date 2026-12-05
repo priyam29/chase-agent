@@ -232,7 +232,7 @@ def item_claims(items, text, mentioned):
             continue
         targets = mentions(items, clause)
         correction = CORRECTION.match(clause)
-        if correction and not targets and len(previous) == 1:
+        if (correction or is_question(clause)) and not targets and len(previous) == 1:
             targets = previous
         for item in targets:
             _, parts = claims.setdefault(item["id"], (item, []))
@@ -241,9 +241,21 @@ def item_claims(items, text, mentioned):
                 corrected = True
             parts.append(clause)
         previous = targets
-    if len(claims) > 1 or corrected:
-        return [(item, " ".join(parts)) for item, parts in claims.values()]
+    if len(claims) > 1 or corrected or any(any(map(is_question, parts)) and not all(map(is_question, parts))
+                                          for _, parts in claims.values()):
+        statements = []
+        for item, parts in claims.values():
+            questions = [part for part in parts if is_question(part)]
+            explanations = [part for part in parts if not is_question(part)]
+            if explanations:
+                statements.append((item, " ".join(explanations)))
+            statements.extend((item, question) for question in questions)
+        return statements
     return [(item, text) for item in mentioned]
+
+
+def is_question(text):
+    return bool(re.search(r"\b(what|which|when|where|who|how|can you)\b.*\?", text, re.I))
 
 
 def advice_item(msg, quote, run_at, type_="advice"):
@@ -358,7 +370,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
             if re.search(r"\b(no idea|not sure|don.t know|scratch that|i take that back|will (?:dig|look|check)|i.ll (?:dig|look|check))\b", low) and not msg["transcript"]:
                 kind = "promise" if re.search(r"\b(will|i.ll)\b", low) else "unknown"
                 item["next_action"] = "Maya is checking her emails. Follow up." if "email" in low else "Follow up for proof."
-            elif re.search(r"\b(what|which|when|where|who|how|can you)\b.*\?", low) and not msg["transcript"]:
+            elif is_question(text) and not msg["transcript"]:
                 kind = "question"
                 if status == "open":
                     item["next_action"] = "Tom to approve a facts-only reply."
