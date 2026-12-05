@@ -3,9 +3,11 @@ import mimetypes
 from contextlib import nullcontext
 from datetime import date, datetime
 from html import escape
+from io import BytesIO
 from pathlib import Path
 
 import streamlit as st
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from chase.ask import draft
@@ -13,7 +15,8 @@ from chase.find import day, find, money
 from chase.read import CHAT, decode_text
 from chase.records import InputError, bank_text, extract, key, load, safe_path
 from chase.send import selected_sender
-from chase.workflow import approve_send, chase_status, decide, events, nudge, resolve_delivery, run, settings, summarize
+from chase.workflow import (accepted_evidence, approve_send, chase_status, decide, events, nudge, resolve_delivery,
+                            run, save_draft, settings, summarize)
 
 st.set_page_config(page_title="Chase Desk · Keane & Keith", page_icon="☕", layout="wide")
 ROOT, OUT, CACHE = settings()
@@ -27,6 +30,9 @@ st.markdown("""
 [data-testid="stSidebarContent"] p,[data-testid="stSidebarContent"] h2,[data-testid="stSidebarContent"] h3,
 [data-testid="stSidebarContent"] label,[data-testid="stSidebarContent"] small {color:#e8eee7}
 [data-testid="stSidebarContent"] button {background:#224237;color:#f7f6ee;border:1px solid #5c7569}
+[data-testid="stSidebarContent"] [data-testid="stFileUploaderDropzone"] {color:#20362d;flex-wrap:wrap}
+[data-testid="stSidebarContent"] [data-testid="stFileUploaderDropzone"] small,
+[data-testid="stSidebarContent"] [data-testid="stFileUploaderDropzone"] span {color:#20362d;white-space:normal}
 .kk-brand {font-family:Georgia,serif;font-size:1.64rem;color:#f8f7f3;line-height:1.12}
 .kk-side {text-transform:uppercase;letter-spacing:.19em;font-size:.64rem;color:#bccebe;margin:8px 0 28px}
 .kk-tag {display:inline-block;color:#496356;border:1px solid #bac9bf;background:#edf2ea;
@@ -54,14 +60,30 @@ border-left:3px solid #397558;color:#20362d;padding:15px 19px;font-size:.9rem;li
 </style>""", unsafe_allow_html=True)
 
 
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+IMAGE_ERRORS = (OSError, ValueError, SyntaxError, Image.DecompressionBombError)
+
+
 def inbound_upload(files):
-    allowed = {".eml", ".txt", ".pdf", ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+    allowed = {".eml", ".txt", ".pdf"} | IMAGE_EXTENSIONS
     inbound = ROOT / "this-week/larkhall"
+    uploaded, warnings = 0, []
     for upload in files or []:
         name = Path(upload.name).name
         extension = Path(name).suffix.lower()
         if extension not in allowed:
             continue
+        data = upload.getvalue()
+        if not data or (extension == ".txt" and not data.strip()):
+            warnings.append(f"{name}: empty file was not imported.")
+            continue
+        if extension in IMAGE_EXTENSIONS:
+            try:
+                with Image.open(BytesIO(data)) as image:
+                    image.load()
+            except IMAGE_ERRORS:
+                warnings.append(f"{name}: unreadable image was not imported.")
+                continue
         folder = inbound / "whatsapp" / ".board-uploads"
         if extension == ".txt":
             try:
@@ -76,12 +98,18 @@ def inbound_upload(files):
             if "transcripts" in folder.parts:
                 raise ValueError(f"A transcript named {name} is already on file.")
             path = folder / (key(upload.getvalue())[:8] + "-" + name)
-        path.write_bytes(upload.getvalue())
+        path.write_bytes(data)
+        uploaded += 1
+    return uploaded, warnings
 
 
 def trigger(files=None):
     try:
-        inbound_upload(files)
+        if files:
+            uploaded, warnings = inbound_upload(files)
+            st.session_state.upload_warnings = warnings
+            if not uploaded:
+                return
         with st.spinner("Checking statements and receipt evidence…"):
             run(ROOT, OUT, CACHE)
         st.session_state.before_replies = False
@@ -104,7 +132,7 @@ with st.sidebar:
         st.session_state.before_replies = not preview
         st.rerun()
     with st.expander("Upload new replies"):
-        uploads = st.file_uploader("WhatsApp exports, email, transcript or proof",
+        uploads = st.file_uploader("Choose reply files",
                                    type=["txt", "eml", "pdf", "jpg", "jpeg", "png", "webp", "tif", "tiff"],
                                    accept_multiple_files=True)
         if st.button("Import and process", disabled=not uploads, width="stretch"):
@@ -148,12 +176,14 @@ vat_due = date.fromisoformat(p["due"])
 st.markdown(f"""
 <div class="kk-hero">
   <span class="kk-tag">Chase workspace &nbsp; / &nbsp; {escape(p['vat_period'])}</span>
-  <h1 class="kk-heading">Good morning, Fiona.</h1>
+  <h1 class="kk-heading">Chase review desk</h1>
   <p class="kk-sub">{escape(state['client_name'])} · {day(p['start'])}–{day(p['end'])} {p['end'][:4]}
   &nbsp; | &nbsp; Agent run {run_date:%H:%M} · VAT due {vat_due:%d %b %Y} ({remaining} days on demo date)</p>
 </div>""", unsafe_allow_html=True)
 if notice := st.session_state.pop("notice", None):
     st.toast(notice)
+for warning in st.session_state.get("upload_warnings", []):
+    st.warning(warning)
 if preview:
     st.info("Before replies · Read-only preview. Existing decisions, advice handoffs and sent messages are unchanged.")
 for warning in state.get("ingestion_warnings", []):
@@ -193,8 +223,8 @@ def source_detail(loc, prefix):
                     st.code(lines[loc["line"]-1].strip(), language=None, wrap_lines=True)
         if st.toggle("View source file", key=f"{prefix}-view"):
             suffix = path.suffix.lower()
-            if suffix in {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}:
-                st.image(path.read_bytes(), caption=path.name)
+            if suffix in IMAGE_EXTENSIONS:
+                render_image(path, path.name)
             elif suffix == ".pdf":
                 pages = extract(path, CACHE).rstrip("\f").split("\f")
                 page = min(loc.get("page", 1), len(pages))
@@ -210,19 +240,28 @@ def source_detail(loc, prefix):
         st.warning("Source file is no longer available in the configured pack.")
 
 
+def render_image(path, caption, width="content"):
+    try:
+        with Image.open(path) as image:
+            image.load()
+            st.image(image, caption=caption, width=width)
+    except IMAGE_ERRORS:
+        st.warning(f"{path.name}: evidence image could not be opened.")
+
+
 def evidence_detail(item):
     for idx, evidence in enumerate(dict.fromkeys(item["evidence"])):
         path = safe_path(ROOT, evidence)
         if path:
             suffix = path.suffix.lower()
-            if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
-                st.image(str(path), caption=path.name, width=420)
+            if suffix in IMAGE_EXTENSIONS:
+                render_image(path, path.name, width=420)
             else:
                 st.download_button("Open evidence file", path.read_bytes(), path.name, key=f"{item['id']}-proof-{idx}")
     for idx, a in enumerate(item["answers"]):
         if a.get("email_asset") and (path := safe_path(CACHE/"email_assets", a["email_asset"])):
             if path.suffix != ".pdf":
-                st.image(str(path), caption="Email attachment", width=420)
+                render_image(path, "Email attachment", width=420)
             else:
                 st.download_button("Open email attachment", path.read_bytes(), path.name, key=f"{item['id']}-asset-{idx}")
 
@@ -265,6 +304,9 @@ def item_detail(item, expanded=False):
             st.caption(f"{h['at']} · {h['by']} · {h['from'] or 'new'} → {h['to']} · {h['why']}")
         if item["status"] == "cleared":
             action_button(item, "Accept evidence", "approve", False)
+        elif accepted_evidence(item):
+            st.caption("Evidence accepted by Tom. This is not a VAT decision.")
+            action_button(item, "Undo evidence acceptance", "undo_accept_evidence", False)
 
 
 def action_button(item, label, action, primary=True):
@@ -295,7 +337,7 @@ for m in drafts:
         st.markdown(f'<span class="kk-label">WhatsApp &nbsp; / &nbsp; {kind} &nbsp; / &nbsp; {label}</span>',
                     unsafe_allow_html=True)
         st.write(f"Client: {m['to']} · Delivery: {m.get('attempt_destination') or destination or 'Not configured'}")
-        st.markdown(f'<div class="kk-msg">{escape(m["text"])}</div>', unsafe_allow_html=True)
+        message_preview = st.empty()
         with st.expander("Statement sources for this draft"):
             for i in state["items"]:
                 if i["id"] in m["item_ids"]:
@@ -303,8 +345,10 @@ for m in drafts:
                     source_detail(i["source"], f"{m['id']}-{i['id']}")
         text = m["text"]
         if preview:
+            message_preview.markdown(f'<div class="kk-msg">{escape(text)}</div>', unsafe_allow_html=True)
             continue
         if m["status"] == "delivery_uncertain":
+            message_preview.markdown(f'<div class="kk-msg">{escape(text)}</div>', unsafe_allow_html=True)
             st.warning("Check the recipient or provider, then record what happened. Neither action sends a message.")
             for col, (caption, delivered) in zip(st.columns(2), (("Mark delivered", True), ("Mark not delivered", False))):
                 if col.button(caption, key=f"{m['id']}-resolve-{delivered}"):
@@ -315,16 +359,25 @@ for m in drafts:
                     except ValueError as exc:
                         st.error(str(exc))
             continue
-        text = st.text_area("Edit message to Maya", text, height=185, key=f"{m['id']}-edit")
+        text = st.text_area("Edit message to Maya", text, height=185, key=f"{m['id']}-edit").strip()
+        message_preview.markdown(f'<div class="kk-msg">{escape(text)}</div>', unsafe_allow_html=True)
+        if text != m["text"]:
+            st.caption("Unsaved edits. Save to keep them after reloading.")
+        if st.button("Save draft", key=f"{m['id']}-save", disabled=not text or text == m["text"]):
+            try:
+                save_draft(OUT, m["id"], text, editor="Tom")
+                st.session_state.notice = "Draft saved. Nothing was sent."
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
         if m["kind"] == "facts_reply":
-            st.caption("Edit the greeting or sign-off if needed; keep the statement details unchanged.")
+            st.caption("A facts-only reply answers Maya using the statement, without guessing what the payment was for.")
+            st.caption("You can edit the greeting and sign-off; keep the statement details unchanged.")
             question = next((a for i in state["items"] if i["id"] in m["item_ids"]
                              for a in reversed(i["answers"]) if a["type"] == "question"), None)
             if question:
                 asked_at = datetime.fromisoformat(question["at"])
-                interval = max(run_date - asked_at, run_date - run_date)
-                st.caption(f"Maya asked on {asked_at:%d %b at %H:%M} · waiting {interval.days}d "
-                           f"{interval.seconds // 3600}h at the demo run.")
+                st.caption(f"Waiting since Maya’s message on {asked_at:%d %b %Y at %H:%M %Z}.")
         if destination_error:
             st.error(destination_error)
         if st.button("Approve and send", key=f"{m['id']}-send", type="primary", disabled=not destination):
@@ -421,20 +474,21 @@ for item in waiting:
     nudge_button("Nudge Maya", [item["id"]], f"nudge-{item['id']}")
     item_detail(item)
 
-for item in state["items"]:
-    if item["status"] == "waiting_on_us" and item.get("queue") != "additional":
-        st.caption("Waiting on Tom to answer Maya")
+waiting_on_tom = [i for i in state["items"] if i["status"] == "waiting_on_us"]
+if waiting_on_tom:
+    heading("Waiting on Tom", "Maya asked a question; review the facts-only reply above before sending.")
+    for item in waiting_on_tom:
         item_detail(item)
 
 heading("Cleared overnight", "Receipts matched by amount, date and merchant or card. VAT flags remain for Tom.")
 for item in state["items"]:
-    if item["status"] == "cleared":
-        item_detail(item)
+    if item["status"] == "cleared" or accepted_evidence(item):
+        item_detail(item, expanded=accepted_evidence(item) and bool(item["flags"]))
 
 additional = {i["id"]: i for i in state["items"] if i.get("queue") == "additional" and i["status"] in {"open", "waiting_on_us"}}
 if additional:
     heading(f"Additional open items · {len(additional)}",
-            "Unmatched and still open; not included in the current seven-question chase batch.")
+            "Internal reconciliation: check these unmatched payments against firm records. They aren’t in the current chase batch.")
     picker = st.selectbox("Inspect an additional open item", list(additional),
                           format_func=lambda ident: f"{day(additional[ident]['date'])} · {item_title(additional[ident])}")
     source_detail(additional[picker]["source"], f"additional-{picker}")

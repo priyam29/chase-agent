@@ -264,6 +264,11 @@ def advice_item(msg, quote, run_at, type_="advice"):
     supplier = re.search(r"(?im)^From: .*?<[^@]+@([a-z]+)coffee\.", quote)
     if supplier and title:
         title = f"{supplier[1].title()} supply offer" if "supply" in title.lower() else f"{supplier[1].title()} — {title}"
+    if not title and type_ == "advice" and quote.strip():
+        title = " ".join(quote.split())
+        if len(title) > 75:
+            title = title[:72].rsplit(" ", 1)[0] + "…"
+        title = title[0].upper() + title[1:]
     item = item_from({"counterparty": title or ("Maya’s advice request" if type_ == "advice" else "Unmatched reply"),
                       "type": "other", "amount": 0, "date": msg["timestamp"][:10], "card": None,
                       "currency": "GBP", "source": msg["source"], "description": "", "id": None}, ident, run_at)
@@ -374,7 +379,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                 kind = "question"
                 if status == "open":
                     item["next_action"] = "Tom to approve a facts-only reply."
-                    transition(item, "waiting_on_us", "Maya asked about the statement line.", run_at)
+                    transition(item, "waiting_on_us", "Maya asked about the statement line.", msg["timestamp"])
             else:
                 kind = "answer"
                 quote = text

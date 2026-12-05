@@ -1,3 +1,4 @@
+import csv
 import json
 import shutil
 from datetime import datetime
@@ -167,7 +168,7 @@ def test_board_golden_and_review_button(tmp_path, cache, monkeypatch):
     monkeypatch.setenv("CHASE_CACHE", str(cache))
     app = AppTest.from_file(str(ROOT/"board/app.py"), default_timeout=30).run()
     assert not app.exception
-    assert any("Good morning, Fiona" in block.value for block in app.markdown)
+    assert any("Chase review desk" in block.value for block in app.markdown)
     for text in ("Needs you</span><strong>2", "Cleared overnight</span><strong>2",
                  "Waiting on Maya</span><strong>4", "Messages to approve</span><strong>1"):
         assert any(text in block.value for block in app.markdown)
@@ -203,3 +204,85 @@ def test_board_preview_cannot_reset_live_decisions_or_send_drafts(tmp_path, cach
     assert any("Cleared overnight</span><strong>2" in block.value for block in app.markdown)
     assert all(button.label != "Approve and send" for button in app.button)
     assert {file.name: file.read_bytes() for file in out.iterdir() if file.is_file()} == snapshot
+
+
+def test_board_rejects_bad_uploads_and_renders_legacy_corrupt_evidence(tmp_path, cache, monkeypatch):
+    pack, out = tmp_path/"pack", tmp_path/"out"
+    shutil.copytree(DEMO, pack)
+    monkeypatch.setenv("PACK_ROOT", str(pack))
+    monkeypatch.setenv("CHASE_OUT", str(out))
+    monkeypatch.setenv("CHASE_CACHE", str(cache))
+    state, _ = run(pack, out, cache)
+    (pack / state["items"][2]["evidence"][0]).write_bytes(b"not a photo")
+    app = AppTest.from_file(str(ROOT/"board/app.py"), default_timeout=30).run()
+    assert not app.exception
+    assert any("evidence image could not be opened" in w.value for w in app.warning)
+    assert any(e.label == "Audit log and working papers" for e in app.expander)
+    app.get("file_uploader")[0].set_value([
+        ("qa-bad.jpg", b"no photo", "image/jpeg"), ("empty.txt", b"", "text/plain")]).run()
+    next(b for b in app.button if b.label == "Import and process").click().run()
+    assert not app.exception
+    assert any("qa-bad.jpg: unreadable image" in w.value for w in app.warning)
+    assert any("empty.txt: empty file" in w.value for w in app.warning)
+    assert not list((pack/"this-week").rglob("qa-bad.jpg"))
+    assert not list((pack/"this-week").rglob("empty.txt"))
+
+
+def test_board_updates_preview_saves_draft_and_keeps_vat_flag_visible(tmp_path, cache, monkeypatch):
+    out = tmp_path/"out"
+    monkeypatch.setenv("CHASE_OUT", str(out))
+    monkeypatch.setenv("CHASE_CACHE", str(cache))
+    monkeypatch.setenv("CHASE_SENDER", "local")
+    path = str(ROOT/"board/app.py")
+    app = AppTest.from_file(path, default_timeout=30).run()
+    edited = "Hi Maya, please check the listed payments. Thanks, Fiona"
+    app.text_area[0].set_value(edited).run()
+    assert any(f'kk-msg">{edited}' in m.value for m in app.markdown)
+    next(b for b in app.button if b.label == "Save draft").click().run()
+    run(DEMO, out, cache)
+    app = AppTest.from_file(path, default_timeout=30).run()
+    assert app.text_area[0].value == edited
+    next(b for b in app.button if b.label == "Approve and send").click().run()
+    assert json.loads((out/"local-delivery.jsonl").read_text())["text"] == edited
+    receipt = next(e for e in app.expander if "VAUXHALL PACKAGING" in e.label)
+    receipt.button[0].click().run()
+    receipt = next(e for e in app.expander if "VAUXHALL PACKAGING" in e.label)
+    assert any("Supplier VAT number not visible" in w.value for w in receipt.warning)
+    assert any(b.label == "Undo evidence acceptance" for b in receipt.button)
+    next(b for b in receipt.button if b.label == "Undo evidence acceptance").click().run()
+    assert any(b.label == "Accept evidence" for b in app.button)
+    assert not app.exception
+
+
+def test_w5_reflects_approval_and_reask_requests_proof(tmp_path, cache):
+    out = tmp_path/"out"
+    state, _ = run(DEMO, out, cache)
+    cash = state["items"][0]["id"]
+    decide(out, cash, "approve")
+    with (out/"queries_w5.csv").open() as f:
+        row = next(r for r in csv.DictReader(f) if r["#"] == cash)
+    assert row["Resolution / Journal"] == "Approved by a human reviewer."
+    other = tmp_path/"reask-out"
+    run(DEMO, other, cache)
+    decide(other, cash, "ask_again")
+    state, (follow_up,) = run(DEMO, other, cache)
+    assert "Could you send a receipt or other proof?" in state["items"][0]["question"]
+    assert "Could you send a receipt or other proof?" in follow_up["text"]
+    assert "What was this used for?" not in follow_up["text"]
+
+
+def test_facts_uses_asked_at_and_lists_item_under_tom(tmp_path, cache, monkeypatch):
+    pack, out = tmp_path/"pack", tmp_path/"out"
+    shutil.copytree(DEMO, pack)
+    for fixture in ("wa_question.txt", "wa_advice.txt"):
+        shutil.copy(ROOT/"fixtures/larkhall"/fixture, pack/"this-week/larkhall/whatsapp")
+    monkeypatch.setenv("PACK_ROOT", str(pack))
+    monkeypatch.setenv("CHASE_OUT", str(out))
+    monkeypatch.setenv("CHASE_CACHE", str(cache))
+    app = AppTest.from_file(str(ROOT/"board/app.py"), default_timeout=30).run()
+    assert any("Waiting on Tom" in m.value for m in app.markdown)
+    assert any("Waiting on Maya</span><strong>3" in m.value for m in app.markdown)
+    assert any("07 Dec 2026 at 09:20" in c.value for c in app.caption)
+    assert app.text_area[0].label == "Edit message to Maya"
+    assert any("Can I claim the petrol?" in e.label for e in app.expander)
+    assert not app.exception

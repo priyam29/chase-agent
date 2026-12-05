@@ -66,7 +66,9 @@ def draft(state, follow_up):
                      f"That's {progress} of {len(chase_items)} sorted. Just {len(waiting)} left:")
     questions = []
     for n, item in enumerate(intake, 1):
-        if follow_up and any(a["type"] in {"promise", "unknown"} for a in item["answers"]):
+        if item.get("reask"):
+            question = item["question"]
+        elif follow_up and any(a["type"] in {"promise", "unknown"} for a in item["answers"]):
             question = f"{subject(item)}. Any luck in your emails?"
         elif follow_up and item["kind"] == "missing_receipt" and "PRINT" in item["payee"].split():
             question = f"{subject(item)}. Receipt or invoice?"

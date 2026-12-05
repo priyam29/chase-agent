@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .ask import draft, facts_valid, reminder
-from .find import find
+from .find import find, subject
 from .read import apply_replies, collect, same_explanation, transition
 from .records import DEMO, ROOT, dump, key, load
 from .send import selected_sender
@@ -70,14 +70,25 @@ def write_outputs(out, state, outbox):
         sink = csv.writer(file)
         sink.writerow(["#", "Raised", "Item", "Asked How", "Answered", "Resolution / Journal"])
         for item in state["items"]:
+            resolution = (item["history"][-1]["why"] if item["status"] == "closed"
+                          else item["next_action"] if item.get("reask")
+                          else item["proposed"] or item["status"])
             sink.writerow([item["id"], state["chase_sent_at"][:10], item["question"], "WhatsApp draft",
-                           "; ".join(a["at"] for a in item["answers"]), item["proposed"] or item["status"]])
+                           "; ".join(a["at"] for a in item["answers"]), resolution])
+
+
+def apply_reask(item):
+    item.update(reask=True, proposed=None, question=f"{subject(item)}. Could you send a receipt or other proof?")
+
+
+def accepted_evidence(item):
+    return item["status"] == "closed" and item["history"][-1]["from"] == "cleared"
 
 
 def replay(state, trail):
     by = {item_key(item): item for item in state["items"]}
     for event in trail:
-        if event["action"] not in {"approve", "ask_again", "move_to_advice"}:
+        if event["action"] not in {"approve", "ask_again", "move_to_advice", "undo_accept_evidence"}:
             continue
         item = by.get(event.get("item_key"))
         if not item:
@@ -92,6 +103,8 @@ def replay(state, trail):
         transition(item, event["to_status"], event["note"], event["at"], event["who"])
         if event["action"] == "move_to_advice":
             item["advice_handoff"] = True
+        elif event["action"] == "ask_again":
+            apply_reask(item)
         item["next_action"] = event.get("next_action")
 
 
@@ -138,6 +151,9 @@ def refresh_drafts(state, outbox, follow_up, propose=True):
     for m in pending:
         while (prior := history.get(m["id"])) and prior["status"] == "failed":
             m["id"] = "out-" + key(m["id"] + prior["resolved_at"])
+        previous = next((p for p in outbox if p["id"] == m["id"] and p["status"] == "draft"), None)
+        if previous and previous.get("edited_at"):
+            m.update({k: previous[k] for k in ("text", "original_text", "edited_at", "edited_by")})
     return [*history.values(), *(m for m in pending if m["id"] not in history)]
 
 
@@ -193,15 +209,20 @@ def decide(out, ident, action):
         status = item["status"]
         if action == "approve" and status in {"review", "cleared", "fiona"}:
             to, note, next_action = "closed", "Approved by a human reviewer.", None
+            if status == "cleared":
+                note = "Evidence accepted by Tom."
+        elif action == "undo_accept_evidence" and accepted_evidence(item):
+            to, note, next_action = "cleared", "Tom undid evidence acceptance; the receipt match remains.", None
         elif action == "ask_again" and status == "review":
             to, note, next_action = "open", "Reviewer requested more evidence.", "Ask again for documentary evidence."
+            apply_reask(item)
         elif action == "move_to_advice" and status == "fiona" and item["kind"] == "not_chase_item":
             to, note, next_action = "closed", "Moved to the internal advice handoff.", None
             item["advice_handoff"] = True
         else:
             raise ValueError("That decision is no longer available for this item.")
         at = now()
-        transition(item, to, note, at, "Tom" if status == "cleared" else "Fiona")
+        transition(item, to, note, at, "Tom" if status == "cleared" or action == "undo_accept_evidence" else "Fiona")
         item["next_action"] = next_action
         event = {"at": at, "who": item["history"][-1]["by"], "item_id": ident, "item_key": item_key(item),
                  "action": action, "from_status": status, "to_status": to, "note": note, "next_action": next_action}
@@ -211,6 +232,24 @@ def decide(out, ident, action):
         if action == "ask_again":
             outbox = refresh_drafts(state, outbox, True)
         write_outputs(out, state, outbox)
+
+
+def save_draft(out, ident, text, *, editor):
+    with lock(out):
+        state = load(out/"open_items.json", {})
+        outbox = load(out/"outbox.json", [])
+        msg = next((m for m in outbox if m["id"] == ident and m["status"] == "draft"), None)
+        text = text.strip()
+        if not msg or not text:
+            raise ValueError("Select a current non-empty draft.")
+        if msg["kind"] == "facts_reply":
+            items = [i for i in state["items"] if i["id"] in msg["item_ids"] and message_covers(i, msg)]
+            if not items or len(items) != len(msg["item_ids"]) or not facts_valid(items, text):
+                raise ValueError("Facts replies must use the precise source-backed text.")
+        if text != msg["text"]:
+            original = msg.get("original_text", msg["text"])
+            msg.update(text=text, original_text=original, edited_at=now(), edited_by=editor if original != text else None)
+            write_outputs(out, state, outbox)
 
 
 def approve_send(out, ident, text, *, approver=None, retry=False):
@@ -240,8 +279,9 @@ def approve_send(out, ident, text, *, approver=None, retry=False):
             raise ValueError("Retry requires the original delivery destination.")
         stamp = now()
         original = msg.get("original_text", msg["text"])
+        editor = msg.get("edited_by") if msg.get("edited_at") and text == msg["text"] else approver
         msg.update(text=text, status="delivery_uncertain", approved_by=approver,
-                   original_text=original, edited_by=approver if text != original else None,
+                   original_text=original, edited_by=editor if text != original else None,
                    attempted_at=stamp, attempt_destination=destination)
         if msg["kind"] == "facts_reply":
             msg["answered_questions"] = {item_key(i): latest_question(i) for i in items}
