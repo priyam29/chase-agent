@@ -256,7 +256,8 @@ def item_claims(items, text, mentioned):
 
 
 def is_question(text):
-    return bool(re.search(r"\b(what|which|when|where|who|how|can you)\b.*\?", text, re.I))
+    return bool(re.search(r"\b(what|which|when|where|who|how|can you)\b.*\?|"
+                          r"\b(?:right|correct|(?:isn|wasn)['’]t it)\s*\?\s*$", text, re.I))
 
 
 def advice_item(msg, quote, run_at, type_="advice"):
