@@ -55,3 +55,26 @@ def test_reference_cross_check_preserves_sheet_row_and_pdf_page(tmp_path, monkey
     item = {"date": "2026-10-03", "payee": "LONDON DIRECT ONLINE", "amount": 84, "status": "open"}
     assert workbook_rows(item, report) == [found]
     assert item["status"] == "open"
+
+
+def test_reference_cross_check_finds_nested_receipt(tmp_path, monkeypatch):
+    books = tmp_path/"spreadsheet"
+    books.mkdir()
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Costs"
+    for _ in range(3):
+        sheet.append([""])
+    sheet.append(["Date", "Supplier", "Ref / Inv", "Amount (GBP)"])
+    sheet.append(["2026-10-03", "London Direct Online", "CD-0118", 84])
+    book.save(books/"costs.xlsx")
+    receipts = tmp_path/"receipts"/"october"
+    receipts.mkdir(parents=True)
+    (receipts/"receipt.pdf").touch()
+    monkeypatch.setattr("chase.workbook.extract", lambda *_: "Receipt Ref: CD-0118")
+
+    report = cross_check(tmp_path, tmp_path, tmp_path/"cache")
+
+    row, = report["rows"]
+    assert row["reference_status"] == "PDF reference candidate"
+    assert row["receipts"] == [{"file": "receipts/october/receipt.pdf", "page": 1}]

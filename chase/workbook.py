@@ -63,7 +63,7 @@ def cross_check(root, folder, cache):
         except (OSError, ValueError, KeyError, BadZipFile, InvalidFileException, ParseError) as exc:
             report["warnings"].append(f"{source(root, path)['file']}: Costs cross-check unavailable ({exc}).")
     receipts = {}
-    for path in sorted((folder/"receipts").glob("*.pdf")):
+    for path in sorted(p for p in (folder/"receipts").rglob("*") if p.is_file() and p.suffix.lower() == ".pdf"):
         try:
             pages = extract(path, cache).split("\f")
         except OSError:
