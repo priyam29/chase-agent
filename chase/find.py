@@ -2,7 +2,7 @@ import re
 from datetime import date
 from decimal import Decimal
 
-from .records import ROOT, bank, card_pdf, evidence_index, extract, load, matches, similarity, source
+from .records import ROOT, InputError, bank, card_pdf, evidence_index, extract, load, matches, similarity, source
 
 
 def money(value):
@@ -78,8 +78,13 @@ def item_from(tx, ident, run_at):
 def find(root, cache, period="26A3"):
     cfg = load(ROOT/"config/larkhall.json", {})
     obligations_path = root/"firm/hmrc-api/vat-obligations-larkhall.json"
-    obligations = load(obligations_path, {})["obligations"]
-    p = next(entry for entry in obligations if entry["periodKey"] == period)
+    try:
+        obligations = load(obligations_path, {})["obligations"]
+        p = next(entry for entry in obligations if entry["periodKey"] == period)
+        for field in ("start", "end", "due"):
+            date.fromisoformat(p[field])
+    except (OSError, KeyError, TypeError, StopIteration, ValueError) as exc:
+        raise InputError(f"{obligations_path}: expected VAT obligations JSON with start, end and due dates for {period}") from exc
     period_line = next((n for n, line in enumerate(obligations_path.read_text().splitlines(), 1)
                         if re.search(rf'"periodKey"\s*:\s*"{period}"', line)), 1)
     prior = root / "worked-examples/larkhall"
@@ -87,9 +92,32 @@ def find(root, cache, period="26A3"):
     folders = [current, prior] if current != prior else [current, root/"clients/larkhall"]
     docs = evidence_index(root, cache, current, prior if current != prior else None)
     # Matching may use the latest available prior statement, but spend is in-period only.
-    card_paths = sorted((current/"card").glob("*.pdf"))
-    txs = [t for path in sorted((current/"bank").glob("*.csv")) for t in bank(root, path)]
-    txs += [t for path in card_paths for t in card_pdf(root, path, cache)]
+    txs, coverage, card_months, card_ends = [], [], set(), []
+    for path in sorted((current/"card").glob("*.pdf")):
+        rows = list(card_pdf(root, path, cache))
+        if rows:
+            card_ends.append(path.stem[-10:])
+            card_months.add(path.stem[-10:-3])
+            txs.extend(rows)
+        else:
+            coverage.append(f"{source(root, path)['file']}: empty card statement")
+    bank_paths = sorted((current/"bank").glob("*.csv"))
+    bank_months = set()
+    for path in bank_paths:
+        rows = list(bank(root, path))
+        if rows:
+            bank_months.add(path.stem)
+            txs.extend(rows)
+        else:
+            coverage.append(f"{source(root, path)['file']}: empty bank export")
+    month = date.fromisoformat(p["start"]).replace(day=1)
+    while month <= date.fromisoformat(p["end"]):
+        name = month.strftime("%Y-%m")
+        if name not in bank_months:
+            coverage.append(f"{name}: no bank transactions imported from {source(root, current/'bank')['file']}")
+        if name not in card_months:
+            coverage.append(f"{name}: no card transactions imported from {source(root, current/'card')['file']}")
+        month = date(month.year + (month.month == 12), month.month % 12 + 1, 1)
     txs = sorted((t for t in txs if p["start"] <= t["date"] <= p["end"]),
                  key=lambda t: (t["date"], t["id"]))
     outflows = [t for t in txs if t["amount"] < 0]
@@ -97,7 +125,7 @@ def find(root, cache, period="26A3"):
     for tx in outflows:
         if tx["type"] in {"transfer", "fee"}:
             continue
-        test = {"payee": payee, "date": tx["date"], "amount": -tx["amount"], "card": tx["card"], "currency": "GBP"}
+        test = {"payee": tx["counterparty"], "date": tx["date"], "amount": -tx["amount"], "card": tx["card"], "currency": "GBP"}
         explained = known_bank(root, cache, tx, docs, folders) if not tx["card"] else None
         match = next((doc for doc in docs if matches(test, doc)), None) if not explained else None
         if match or explained:
@@ -126,10 +154,11 @@ def find(root, cache, period="26A3"):
             item = item_from(tx, f"LAR-{period}-extra-{tx['id'].removeprefix('lar-')}", cfg["demo_run_at"])
             item.update(queue="additional", next_action="No matching evidence. Review separately from this chase batch.")
             items.append(item)
-    statement_end = max((f.stem[-10:] for f in card_paths), default=None)
+    statement_end = max(card_ends, default=None)
     return {"client": "larkhall", "client_name": cfg["client_name"], "contact": cfg["contact"],
             "period": {"start": p["start"], "end": p["end"], "vat_period": period, "due": p["due"]},
             "chase_sent_at": cfg["chase_sent_at"], "run_at": cfg["demo_run_at"],
             "items": items, "period_source": source(root, obligations_path, line=period_line),
+            "coverage_warnings": coverage,
             "card_through": statement_end,
             "statement_gap": statement_end is None or statement_end < p["end"]}, txs, docs

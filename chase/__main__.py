@@ -1,5 +1,7 @@
 import argparse
+import sys
 
+from .records import InputError
 from .workflow import run, settings, summarize
 
 
@@ -10,7 +12,14 @@ def main():
     parser.add_argument("--period", choices=["26A2", "26A3"], default="26A3")
     parser.add_argument("--baseline", action="store_true", help="Ignore this-week replies for the initial view.")
     args = parser.parse_args()
-    state, outbox = run(*settings(), step=args.step, period=args.period, include_replies=not args.baseline)
+    try:
+        state, outbox = run(*settings(), step=args.step, period=args.period, include_replies=not args.baseline)
+    except InputError as exc:
+        parser.exit(1, f"Input error: {exc}\n")
+    for warning in state["coverage_warnings"]:
+        print(f"Incomplete coverage: {warning}", file=sys.stderr)
+    for warning in state.get("ingestion_warnings", []):
+        print(f"Reply import warning: {warning}", file=sys.stderr)
     n, c, w, m = summarize(state, outbox)
     print(f"{state['period']['vat_period']} · {n} needs you · {c} cleared · {w} waiting on Maya · {m} drafts")
 

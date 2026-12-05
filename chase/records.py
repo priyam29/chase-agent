@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from pathlib import Path
 from threading import get_native_id
@@ -17,6 +17,23 @@ ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / "data/demo"
 MONEY = r"[\d,]+\.\d{2}"
 DMY = r"\d{2}/\d{2}/\d{4}"
+
+class InputError(ValueError):
+    pass
+
+
+def bank_text(path):
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("cp1252")
+    if "\0" in text:
+        raise ValueError("unexpected NUL; expected UTF-8, Windows-1252, or UTF-16 with BOM")
+    return text
 
 
 def key(value):
@@ -94,32 +111,60 @@ def transaction(ident, d, desc, amount, loc, kind, card=None):
 def bank(root, path):
     kinds = {"DD": "purchase", "SO": "rent", "FPO": "purchase", "PAY": "purchase",
              "DEB": "card_payment", "CPT": "cash", "CHG": "fee", "TFR": "transfer"}
-    with path.open(encoding="cp1252", newline="") as file:
-        for row, entry in enumerate(csv.DictReader(file), 2):
+    fields = {"Transaction Date", "Transaction Description", "Transaction Type", "Credit Amount", "Debit Amount"}
+    row = 1
+    try:
+        entries = csv.DictReader(bank_text(path).splitlines(keepends=True), strict=True)
+        if entries.fieldnames is None:
+            return
+        if missing := fields.difference(entries.fieldnames):
+            raise ValueError(f"missing CSV fields: {', '.join(sorted(missing))}")
+        seen = set()
+        while True:
+            row = entries.line_num + 1
+            entry = next(entries, None)
+            if entry is None:
+                break
+            if None in entry or any(v is None for v in entry.values()):
+                raise ValueError("wrong number of CSV fields")
+            signature = tuple(entry.items())
+            if signature in seen:
+                continue
+            seen.add(signature)
             d = iso(entry["Transaction Date"])
             desc = entry["Transaction Description"].strip()
             code = entry["Transaction Type"]
             card = re.match(r"CARD (\d{4}) ", desc)
             amount = gbp(entry["Credit Amount"] or 0) - gbp(entry["Debit Amount"] or 0)
+            if not Decimal(str(amount)).is_finite():
+                raise ValueError("Credit Amount and Debit Amount must be finite")
             kind = kinds.get(code, "other")
             if desc == "THAMESIDE CARD SERVICES":
                 kind = "transfer"
             yield transaction(f"lar-bank-{d[:7].replace('-', '')}-{row:04}", d, desc, amount,
                               source(root, path, row=row), kind, card[1] if card else None)
+    except (OSError, ValueError, csv.Error, InvalidOperation) as exc:
+        raise InputError(f"{path}, row {row}: expected a bank CSV with valid transaction dates and amounts ({exc})") from exc
 
 
 def card_pdf(root, path, cache):
     content = extract(path, cache)
+    if not path.stat().st_size:
+        return
     suffix = re.search(r"Card Ending\s+(\d{4})", content)
     if not suffix:
-        raise ValueError(f"No card ending in {path.name}")
+        raise InputError(f"{path}: expected a readable card statement PDF with a Card Ending field")
     for page, block in enumerate(content.split("\f"), 1):
         for line, raw in enumerate(block.splitlines(), 1):
             match = re.fullmatch(rf"\s*({DMY})\s{{2,}}(.+?)\s{{2,}}(-?)£({MONEY})\s*", raw)
             if match:
                 d, desc, credit, money = match.groups()
                 ident = f"lar-card-{path.stem[-10:]}-{page}-{line}"
-                yield transaction(ident, iso(d), desc, gbp(money) * (1 if credit else -1),
+                try:
+                    parsed_date, amount = iso(d), gbp(money) * (1 if credit else -1)
+                except (ValueError, InvalidOperation) as exc:
+                    raise InputError(f"{path}, page {page}, line {line}: invalid card date or amount") from exc
+                yield transaction(ident, parsed_date, desc, amount,
                                   source(root, path, page=page, line=line),
                                   "transfer" if credit else "card_payment", suffix[1])
 
@@ -149,7 +194,7 @@ def document(root, path, cache):
     lines = [s.strip() for s in content.splitlines() if s.strip()]
     if not lines:
         return None
-    if (any(re.search(r"\b(?:estimate|quote|quotation|pro[\s-]?forma)\b", line, re.I) for line in lines[:8])
+    if (re.search(r"\b(?:estimate|quote|quotation|pro[\s-]?forma)\b", content, re.I)
             or re.search(r"\bnot\s+(?:an?\s+)?(?:invoice|receipt)\b|\bno\s+payment\s+(?:received|taken)\b", content, re.I)):
         return None
     is_image = path.suffix.lower() != ".pdf"
