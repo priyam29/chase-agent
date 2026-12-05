@@ -144,6 +144,15 @@ def mentions(items, text):
     return direct
 
 
+def item_claims(items, text, mentioned):
+    clauses = re.split(r"(?<=[.!?])\s+|;\s*|,?\s+(?:and|but)\s+(?=(?:what|which|when|where|who|how|can you)\b)",
+                       text, flags=re.I)
+    claims = [(item, clause) for part in clauses if (clause := part.strip()) for item in mentions(items, clause)]
+    if len({item["id"] for item, _ in claims}) > 1:
+        return claims
+    return [(item, text) for item in mentioned]
+
+
 def advice_item(msg, quote, run_at, type_="advice"):
     ident = "LAR-ADVICE-" + key(msg["id"])[:8]
     title = re.sub(r"^(?:fwd|re):\s*", "", msg["subject"] or "", flags=re.I)
@@ -214,11 +223,13 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
             else:
                 extras.append(advice_item(msg, text, run_at))
             continue
-        if not mentioned:
+        claims = item_claims(items, text, mentioned)
+        if not claims:
             if text and (msg["channel"] == "email" or re.search(r"\b(refund|tax|deadline|invoice|vat)\b", low)):
                 extras.append(advice_item(msg, text, run_at, "unrelated"))
             continue
-        for item in mentioned:
+        for item, text in claims:
+            low = text.casefold()
             status = item["status"]
             if status == "cleared":
                 continue
