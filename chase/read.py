@@ -14,6 +14,7 @@ CHAT = re.compile(r"^\[(\d{2}/\d{2}/\d{4}, \d{2}:\d{2}:\d{2})\] ([^:]+): (.*)$")
 ATTACHED = re.compile(r"<attached:\s*([^>]+)>", re.I)
 IMAGE_FORMATS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".pdf"}
 AMOUNT = re.compile(r"£\s*([\d,]+(?:\.\d{1,2})?)")
+CORRECTION = re.compile(r"^(?:actually\b|correction\b|sorry[,!]|wait[,!]|scratch that\b|i take that back\b)", re.I)
 
 
 def chat_rows(path):
@@ -127,7 +128,7 @@ def mentions(items, text):
     low = text.casefold()
     amounts = {float(m.replace(",", "")) for m in AMOUNT.findall(text)}
     direct = [i for i in items if i["amount"] in amounts or i["payee"].casefold() in low]
-    if not direct and ("three hundred" in low or "cash" in low or "float" in low):
+    if not direct and re.search(r"\bcash withdrawal\b|\bthree hundred(?: quid| pounds)? in cash\b", low):
         cash = [i for i in items if i["kind"] == "cash_withdrawal"]
         if len(cash) == 1:
             return cash
@@ -147,9 +148,24 @@ def mentions(items, text):
 def item_claims(items, text, mentioned):
     clauses = re.split(r"(?<=[.!?])\s+|;\s*|,?\s+(?:and|but)\s+(?=(?:what|which|when|where|who|how|can you)\b)",
                        text, flags=re.I)
-    claims = [(item, clause) for part in clauses if (clause := part.strip()) for item in mentions(items, clause)]
-    if len({item["id"] for item, _ in claims}) > 1:
-        return claims
+    claims, previous, corrected = {}, [], False
+    for part in clauses:
+        clause = part.strip()
+        if not clause:
+            continue
+        targets = mentions(items, clause)
+        correction = CORRECTION.match(clause)
+        if correction and not targets and len(previous) == 1:
+            targets = previous
+        for item in targets:
+            _, parts = claims.setdefault(item["id"], (item, []))
+            if correction and parts:
+                parts.clear()
+                corrected = True
+            parts.append(clause)
+        previous = targets
+    if len(claims) > 1 or corrected:
+        return [(item, " ".join(parts)) for item, parts in claims.values()]
     return [(item, text) for item in mentioned]
 
 
@@ -233,7 +249,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
             status = item["status"]
             if status == "cleared":
                 continue
-            if re.search(r"\b(no idea|not sure|don.t know|will (?:dig|look|check)|i.ll (?:dig|look|check))\b", low) and not msg["transcript"]:
+            if re.search(r"\b(no idea|not sure|don.t know|scratch that|i take that back|will (?:dig|look|check)|i.ll (?:dig|look|check))\b", low) and not msg["transcript"]:
                 kind = "promise" if re.search(r"\b(will|i.ll)\b", low) else "unknown"
                 item["next_action"] = "Maya is checking her emails. Follow up." if "email" in low else "Follow up for proof."
             elif re.search(r"\b(what|which|when|where|who|how|can you)\b.*\?", low) and not msg["transcript"]:
@@ -243,8 +259,10 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                     transition(item, "waiting_on_us", "Maya asked about the statement line.", run_at)
             else:
                 kind = "answer"
-                quote = next((s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
-                              if "float" in s.casefold()), text)
+                quote = text
+                if msg["transcript"]:
+                    quote = next((s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
+                                  if "float" in s.casefold()), text)
                 prior = [a for a in item["answers"] if a["type"] == "answer"]
                 if prior and prior[-1]["quote"] != quote:
                     item["proposed"] = "Multiple explanations received. Compare the exact quotes and verify with Maya."
