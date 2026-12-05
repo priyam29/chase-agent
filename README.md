@@ -51,7 +51,7 @@ Choose **Process this-week replies** to load the replies. Bank CSV and reply tex
 
 ### Optional test delivery
 
-Copy `.env.example` to `.env`, set values for a phone or inbox **you control**, and export them before launching Streamlit (`set -a; source .env; set +a`). Use `CHASE_SENDER=email` for SMTP-over-TLS or `CHASE_SENDER=whatsapp` for a joined Twilio WhatsApp sandbox. The board shows `TEST_RECIPIENT`; it must match an entry in the comma-separated `TEST_RECIPIENT_ALLOWLIST`. Pack addresses ending in `.test` are refused. If delivery is uncertain, check the test inbox or phone before using the explicit retry. The supplied demo uses local delivery; external delivery has not been verified.
+Copy `.env.example` to `.env`, set values for a phone or inbox **you control**, and export them before launching Streamlit (`set -a; source .env; set +a`). Use `CHASE_SENDER=email` for SMTP-over-TLS or `CHASE_SENDER=whatsapp` for a joined Twilio WhatsApp sandbox. The board shows `TEST_RECIPIENT`; it must match an entry in the comma-separated `TEST_RECIPIENT_ALLOWLIST`. Pack addresses ending in `.test` are refused. If delivery is uncertain, check the test inbox or phone, then choose **Mark delivered** or **Mark not delivered**. Neither action sends anything; any replacement draft needs approval. The supplied demo uses local delivery; external delivery has not been verified.
 
 ### Boundaries
 
