@@ -40,7 +40,9 @@ def read_rows(root, path):
             if not (d or supplier or ref):
                 continue
             try:
-                amount = Decimal(str(raw_amount).strip().removeprefix("£").replace(",", ""))
+                value = str(raw_amount).strip().removeprefix("£").strip()
+                separator = "." if re.fullmatch(r"[+-]?\d+,\d{2}", value) else ""
+                amount = Decimal(value.replace(",", separator))
                 amount = float(amount) if amount.is_finite() else None
             except InvalidOperation:
                 amount = None

@@ -98,3 +98,21 @@ def test_text_costs_amounts_match_statement_items(tmp_path):
     for row, amount in zip(report["rows"], (84, 1092), strict=True):
         item = {"date": "2026-10-03", "payee": "London Direct Online", "amount": amount}
         assert workbook_rows(item, report) == [row]
+
+
+def test_costs_decimal_comma_is_not_a_thousands_separator(tmp_path):
+    books = tmp_path/"spreadsheet"
+    books.mkdir()
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Costs"
+    for _ in range(3):
+        sheet.append([""])
+    sheet.append(["Date", "Supplier", "Ref / Inv", "Amount (GBP)"])
+    for value in ("£84,00", "1,092", "1,092.00", "1,092,000"):
+        sheet.append(["2026-10-03", "London Direct Online", "CD-0118", value])
+    book.save(books/"costs.xlsx")
+
+    report = cross_check(tmp_path, tmp_path, tmp_path/"cache")
+
+    assert [row["amount"] for row in report["rows"]] == [84, 1092, 1092, 1092000]
