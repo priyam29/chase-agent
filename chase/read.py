@@ -149,7 +149,8 @@ def collect(root, cache, cutoff, contact, as_of, contact_email=None, warnings=No
             rows = []
         if not rows:
             warn(path, "no readable WhatsApp messages")
-            incomplete_folders.add(path.parent)
+            if path.parent != inbound/"whatsapp"/".board-uploads":
+                incomplete_folders.add(path.parent)
         for row in rows:
             for name in ATTACHED.findall(row[2]):
                 referenced.add((path.parent, name))
