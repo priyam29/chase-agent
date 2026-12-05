@@ -178,7 +178,9 @@ def test_board_golden_and_review_button(tmp_path, cache, monkeypatch):
 
 
 def test_board_preview_cannot_reset_live_decisions_or_send_drafts(tmp_path, cache, monkeypatch):
-    out = tmp_path/"board-out"
+    pack, out = tmp_path/"pack", tmp_path/"board-out"
+    shutil.copytree(DEMO, pack)
+    monkeypatch.setenv("PACK_ROOT", str(pack))
     monkeypatch.setenv("CHASE_OUT", str(out))
     monkeypatch.setenv("CHASE_CACHE", str(cache))
     monkeypatch.setenv("CHASE_SENDER", "local")
@@ -194,15 +196,29 @@ def test_board_preview_cannot_reset_live_decisions_or_send_drafts(tmp_path, cach
     assert json.loads(snapshot["advice_handoff.json"])
     assert len(snapshot["local-delivery.jsonl"].splitlines()) == 1
 
+    uploader = app.sidebar.get("file_uploader")[0]
+    uploader.set_value(("preview.txt", b"[07/12/2026, 09:20:00] Maya Fernandes: What date was the payment?\n",
+                        "text/plain")).run()
+    assert not next(button for button in app.sidebar.button if button.label == "Import and process").disabled
     click("View before replies")
     assert any("Waiting on Maya</span><strong>7" in block.value for block in app.markdown)
     assert all(button.label != "Approve and send" for button in app.button)
+    for label in ("Process this-week replies", "Import and process"):
+        assert next(button for button in app.sidebar.button if button.label == label).disabled
+    assert app.sidebar.get("file_uploader")[0].proto.disabled
+    assert any("Return to the live board" in caption.value for caption in app.sidebar.caption)
+    click("Process this-week replies")
+    click("Import and process")
+    assert any(button.label == "Return to live board" for button in app.sidebar.button)
+    assert not list((pack/"this-week").rglob("preview.txt"))
     assert {file.name: file.read_bytes() for file in out.iterdir() if file.is_file()} == snapshot
 
     click("Return to live board")
     assert any("Waiting on Maya</span><strong>4" in block.value for block in app.markdown)
     assert any("Cleared overnight</span><strong>2" in block.value for block in app.markdown)
     assert all(button.label != "Approve and send" for button in app.button)
+    assert not next(button for button in app.sidebar.button if button.label == "Process this-week replies").disabled
+    assert not app.sidebar.get("file_uploader")[0].proto.disabled
     assert {file.name: file.read_bytes() for file in out.iterdir() if file.is_file()} == snapshot
 
 

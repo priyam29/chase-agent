@@ -104,6 +104,8 @@ def inbound_upload(files):
 
 
 def trigger(files=None):
+    if st.session_state.get("before_replies"):
+        return
     try:
         if files:
             uploaded, warnings = inbound_upload(files)
@@ -126,7 +128,9 @@ with st.sidebar:
     st.markdown("### Chase Desk")
     st.caption("CLIENT 01  /  LARKHALL")
     st.divider()
-    if st.button("Process this-week replies", width="stretch", type="primary"):
+    if preview:
+        st.caption("Return to the live board to upload or process replies.")
+    if st.button("Process this-week replies", width="stretch", type="primary", disabled=preview):
         trigger()
     if st.button("Return to live board" if preview else "View before replies", width="stretch"):
         st.session_state.before_replies = not preview
@@ -134,8 +138,8 @@ with st.sidebar:
     with st.expander("Upload new replies"):
         uploads = st.file_uploader("Choose reply files",
                                    type=["txt", "eml", "pdf", "jpg", "jpeg", "png", "webp", "tif", "tiff"],
-                                   accept_multiple_files=True)
-        if st.button("Import and process", disabled=not uploads, width="stretch"):
+                                   accept_multiple_files=True, disabled=preview)
+        if st.button("Import and process", disabled=preview or not uploads, width="stretch"):
             trigger(uploads)
     st.divider()
     st.caption("SYNTHETIC DATA · TEST WORKSPACE")
