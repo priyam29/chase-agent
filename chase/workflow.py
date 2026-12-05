@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .ask import draft, facts_valid, reminder
+from .ask import draft, facts_valid, pending_question, reminder
 from .find import find, subject
 from .read import apply_replies, collect, same_explanation, transition
 from .records import DEMO, ROOT, dump, key, load
@@ -288,7 +288,7 @@ def approve_send(out, ident, text, *, approver=None, retry=False):
             raise ValueError("The statement items changed. Process the inbox for a new draft.")
         if msg["kind"] == "facts_reply" and (not items or len(items) != len(msg["item_ids"]) or not facts_valid(items, text)):
             raise ValueError("Facts replies must use the precise source-backed text.")
-        if msg["kind"] == "facts_reply" and any(i["status"] != "waiting_on_us" for i in items):
+        if msg["kind"] == "facts_reply" and any(not pending_question(i) for i in items):
             raise ValueError("This question is no longer awaiting a reply.")
         if msg["kind"] != "facts_reply" and (len(items) != len(msg["item_ids"]) or any(i["status"] != "open" for i in items)):
             raise ValueError("This chase no longer matches the open items.")
@@ -303,7 +303,7 @@ def approve_send(out, ident, text, *, approver=None, retry=False):
                    original_text=original, edited_by=editor if text != original else None,
                    attempted_at=stamp, attempt_destination=destination)
         if msg["kind"] == "facts_reply":
-            msg["answered_questions"] = {item_key(i): latest_question(i) for i in items}
+            msg["answered_questions"] = {item_key(i): pending_question(i) for i in items}
         dump(out/"outbox.json", outbox)
         try:
             via = sender.send({**msg, "sent_at": stamp})
@@ -316,10 +316,6 @@ def approve_send(out, ident, text, *, approver=None, retry=False):
         return via
 
 
-def latest_question(item):
-    return next((a["message_id"] for a in reversed(item["answers"]) if a["type"] == "question"), None)
-
-
 def record_delivery(out, msg, items, via, stamp, reviewer):
     msg.update(status="sent", sent_at=stamp, delivered_via=via)
     facts = msg["kind"] == "facts_reply"
@@ -330,13 +326,14 @@ def record_delivery(out, msg, items, via, stamp, reviewer):
         if facts and not question:
             continue
         next_action = "Waiting for Maya’s receipt or explanation."
-        if facts and previous == "waiting_on_us" and question == latest_question(item):
-            transition(item, "open", note, stamp, reviewer)
-            item["next_action"] = next_action
+        if facts and question == pending_question(item):
+            item.pop("pending_facts", None)
+            if previous == "waiting_on_us":
+                transition(item, "open", note, stamp, reviewer)
+                item["next_action"] = next_action
         append(out, {"at": stamp, "who": reviewer, "item_id": item["id"], "item_key": item_key(item),
-                     "action": "facts_sent" if facts else "send", "from_status": "waiting_on_us" if facts else previous,
-                     "to_status": "open" if facts else item["status"], "note": note,
-                     "next_action": next_action if facts else item["next_action"],
+                     "action": "facts_sent" if facts else "send", "from_status": previous,
+                     "to_status": item["status"], "note": note, "next_action": item["next_action"],
                      "edited_by": msg.get("edited_by"), "message_id": question if facts else msg["id"]})
 
 

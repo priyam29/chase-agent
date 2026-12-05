@@ -30,6 +30,13 @@ def combined_facts(items):
     return f"Hi Maya, here are the statement details:\n{lines}\nFiona"
 
 
+def pending_question(item):
+    if item.get("pending_facts"):
+        return item["pending_facts"]
+    if item["status"] == "waiting_on_us":
+        return next((a["message_id"] for a in reversed(item["answers"]) if a["type"] == "question"), None)
+
+
 def message(state, kind, items, text, context=""):
     ids = [i["id"] for i in items]
     ident = "out-" + key(f"{kind}\n{text}\n{ids}\n{context}")
@@ -48,10 +55,9 @@ def reminder(state, items, at):
 def draft(state, follow_up):
     chase_items = [i for i in state["items"] if i.get("queue") != "additional" and i["kind"] != "not_chase_item"]
     waiting = [i for i in chase_items if i["status"] == "open"]
-    facts = [i for i in state["items"] if i["status"] == "waiting_on_us"]
+    facts = [i for i in state["items"] if pending_question(i)]
     if facts:
-        triggers = [next((a["message_id"] for a in reversed(i["answers"]) if a["type"] == "question"), "")
-                    for i in facts]
+        triggers = [pending_question(i) for i in facts]
         return [message(state, "facts_reply", facts, combined_facts(facts), "|".join(triggers))]
     if not waiting:
         return []

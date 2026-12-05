@@ -232,7 +232,8 @@ def item_claims(items, text, mentioned):
             continue
         targets = mentions(items, clause)
         correction = CORRECTION.match(clause)
-        if (correction or is_question(clause)) and not targets and len(previous) == 1:
+        follow_on = re.match(r"^(?:it|that) was for\b", clause, re.I)
+        if (correction or is_question(clause) or follow_on) and not targets and len(previous) == 1:
             targets = previous
         for item in targets:
             _, parts = claims.setdefault(item["id"], (item, []))
@@ -336,6 +337,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                     item["flags"] = [] if doc["supplier_vat_number"] else ["Supplier VAT number not visible on receipt."]
                     item["next_action"] = None
                     item["proposed"] = None
+                    item.pop("pending_facts", None)
                     transition(item, "cleared", "Receipt total, date and card or merchant match the statement.", run_at)
                 else:
                     candidates = mentioned
@@ -391,7 +393,7 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                     item["proposed"] = "Multiple explanations received. Compare the exact quotes and verify with Maya."
                     item["next_action"] = "Fiona to review potentially conflicting explanations."
                     transition(item, "fiona", "More than one differing explanation was received.", run_at)
-                elif status == "open":
+                elif status in {"open", "waiting_on_us"}:
                     item["proposed"] = ("Maya describes a cash float for the market stall, not an expense. Confirm the purpose."
                                         if item["kind"] == "cash_withdrawal" and "float" in low
                                         else "Maya provided an explanation without documentary evidence. Review her exact words.")
@@ -400,9 +402,13 @@ def apply_replies(state, messages, root, cache, sent_facts=None):
                 item["answers"].append(answer(msg, kind, quote))
                 continue
             item["answers"].append(answer(msg, kind, text))
-            if kind == "question" and item["status"] == "waiting_on_us":
+            if kind == "question" and item["status"] in {"waiting_on_us", "review", "fiona"}:
                 event = sent_facts.get((item.get("transaction_id") or item["id"], msg["id"]))
                 if event:
-                    transition(item, event["to_status"], event["note"], event["at"], event["who"])
-                    item["next_action"] = event["next_action"]
+                    item.pop("pending_facts", None)
+                    if item["status"] == "waiting_on_us":
+                        transition(item, "open", event["note"], event["at"], event["who"])
+                        item["next_action"] = "Waiting for Maya’s receipt or explanation."
+                else:
+                    item["pending_facts"] = msg["id"]
     items.extend({item["id"]: item for item in extras}.values())
